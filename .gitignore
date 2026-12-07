@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.log
+*.duckdb
+*.duckdb.wal
+/docs/app-*.png
+/apps/sharkql/app-*.log

@@ -1,0 +1,297 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" font-family="'Segoe UI','Microsoft YaHei UI','Noto Sans SC',sans-serif">
+  <defs>
+    <clipPath id="win"><rect x="40" y="40" width="1360" height="820" rx="14"/></clipPath>
+    <style>
+      .bg { fill:#0F141B; }
+      .surface { fill:#151C24; }
+      .surface2 { fill:#1B242E; }
+      .border { stroke:#263241; stroke-width:1; }
+      .fg { fill:#F2F6FA; }
+      .muted { fill:#9EACBA; }
+      .accent { fill:#FFA726; }
+      .accent-stroke { stroke:#FFA726; }
+      .mono { font-family:'Cascadia Mono','Consolas','JetBrains Mono',monospace; }
+      .t10 { font-size:10px; }
+      .t11 { font-size:11px; }
+      .t12 { font-size:12px; }
+      .t13 { font-size:13px; }
+      .t14 { font-size:14px; }
+      .t16 { font-size:16px; }
+      .t18 { font-size:18px; }
+      .b { font-weight:600; }
+      .tag { font-size:10px; font-weight:600; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="1440" height="900"/>
+  <rect x="40" y="40" width="1360" height="820" rx="14" fill="#0F141B" stroke="#2A3644"/>
+
+  <!-- Title bar -->
+  <g clip-path="url(#win)">
+    <rect x="40" y="40" width="1360" height="48" fill="#151C24"/>
+    <line x1="40" y1="88" x2="1400" y2="88" class="border"/>
+
+    <!-- icon: simplified Q -->
+    <rect x="56" y="50" width="28" height="28" rx="8" fill="#F2F6FA"/>
+    <rect x="63" y="57" width="14" height="14" rx="5" fill="#0F141B"/>
+    <rect x="67" y="62" width="8" height="3" rx="1.5" fill="#9EACBA"/>
+    <line x1="76" y1="71" x2="81" y2="76" stroke="#FFA726" stroke-width="4" stroke-linecap="round"/>
+
+    <text x="94" y="69" class="fg t16 b">SharkQL</text>
+
+    <!-- tab -->
+    <rect x="186" y="52" width="190" height="32" rx="7" fill="#1B242E" stroke="#2A3644"/>
+    <circle cx="203" cy="68" r="3" fill="#FFA726"/>
+    <text x="213" y="72" class="fg t12 mono">capture.pcapng</text>
+    <text x="356" y="72" class="muted t12">×</text>
+    <text x="386" y="72" class="muted t16">+</text>
+
+    <!-- window buttons -->
+    <text x="1322" y="71" class="muted t14">—</text>
+    <rect x="1348" y="60" width="10" height="10" rx="2" fill="none" stroke="#9EACBA"/>
+    <text x="1372" y="71" class="muted t14">×</text>
+
+    <!-- toolbar -->
+    <rect x="40" y="88" width="1360" height="40" fill="#151C24"/>
+    <line x1="40" y1="128" x2="1400" y2="128" class="border"/>
+
+    <rect x="56" y="98" width="74" height="22" rx="5" fill="#1B242E" stroke="#2A3644"/>
+    <text x="68" y="113" class="fg t11">打开</text>
+    <rect x="138" y="98" width="74" height="22" rx="5" fill="#1B242E" stroke="#2A3644"/>
+    <text x="150" y="113" class="fg t11">保存</text>
+    <rect x="220" y="98" width="74" height="22" rx="5" fill="#FFA726"/>
+    <text x="232" y="113" fill="#0F141B" class="t11 b">开始抓包</text>
+    <rect x="302" y="98" width="60" height="22" rx="5" fill="#1B242E" stroke="#2A3644"/>
+    <text x="316" y="113" class="fg t11">停止</text>
+
+    <text x="392" y="113" class="muted t11">接口</text>
+    <rect x="424" y="98" width="132" height="22" rx="5" fill="#1B242E" stroke="#2A3644"/>
+    <text x="436" y="113" class="fg t11">Wi-Fi</text>
+    <text x="542" y="113" class="muted t10">▾</text>
+
+    <text x="600" y="113" class="muted t11">时间</text>
+    <rect x="632" y="98" width="94" height="22" rx="5" fill="#1B242E" stroke="#2A3644"/>
+    <text x="644" y="113" class="fg t11 mono">相对首帧</text>
+
+    <rect x="1214" y="98" width="54" height="22" rx="5" fill="#1B242E" stroke="#2A3644"/>
+    <text x="1224" y="113" class="fg t11">设置</text>
+    <rect x="1276" y="98" width="88" height="22" rx="5" fill="#1B242E" stroke="#2A3644"/>
+    <text x="1290" y="113" class="accent t11 b">AI 助手</text>
+
+    <!-- Filter bar -->
+    <rect x="40" y="128" width="1360" height="58" fill="#151C24"/>
+    <text x="56" y="153" class="muted t11">显示过滤器</text>
+    <rect x="128" y="140" width="888" height="30" rx="6" fill="#0F141B" stroke="#FFA726"/>
+    <text x="140" y="160" class="mono t12" fill="#F2F6FA">ip.addr == 10.0.0.0/8 &amp;&amp; tcp.port == 443</text>
+    <rect x="1026" y="144" width="42" height="22" rx="4" fill="#FFA726"/>
+    <text x="1036" y="159" fill="#0F141B" class="t11 b">应用</text>
+    <rect x="1074" y="144" width="42" height="22" rx="4" fill="#1B242E" stroke="#2A3644"/>
+    <text x="1086" y="159" class="fg t11">清除</text>
+    <text x="1136" y="159" class="muted t11">书签 ▾</text>
+    <text x="1194" y="159" class="muted t11">最近 ▾</text>
+
+    <text x="56" y="181" class="accent t11 b">匹配 12,345 / 1,000,000</text>
+    <text x="208" y="181" class="muted t11">· 18 ms ·</text>
+    <text x="270" y="181" class="accent t11">SQL 加速</text>
+    <text x="1230" y="181" class="muted t10">tshark 4.6.6 · 4 线程</text>
+    <line x1="40" y1="186" x2="1400" y2="186" class="border"/>
+
+    <!-- Left sidebar -->
+    <rect x="40" y="186" width="252" height="604" fill="#151C24"/>
+    <line x1="292" y1="186" x2="292" y2="790" class="border"/>
+
+    <text x="56" y="210" class="muted t10 b">捕获 / 接口</text>
+    <text x="56" y="232" class="accent t11">● Wi-Fi</text>
+    <text x="204" y="232" class="muted t10">1.2 MB/s</text>
+    <text x="56" y="252" class="fg t11">○ 以太网</text>
+    <text x="56" y="272" class="muted t11">○ 回环</text>
+
+    <text x="56" y="306" class="muted t10 b">会话</text>
+    <text x="56" y="326" class="fg t11">TCP</text><text x="230" y="326" class="muted t11 mono">128</text>
+    <text x="56" y="346" class="fg t11">UDP</text><text x="230" y="346" class="muted t11 mono">34</text>
+    <text x="56" y="366" class="fg t11">TLS</text><text x="230" y="366" class="muted t11 mono">21</text>
+
+    <text x="56" y="400" class="muted t10 b">保存的过滤器</text>
+    <rect x="56" y="412" width="220" height="24" rx="5" fill="#1B242E"/>
+    <circle cx="68" cy="424" r="3" fill="#FFA726"/>
+    <text x="78" y="428" class="fg t11">Web 流量</text>
+    <rect x="56" y="442" width="220" height="24" rx="5" fill="#1B242E"/>
+    <circle cx="68" cy="454" r="3" fill="#58A6FF"/>
+    <text x="78" y="458" class="fg t11">DNS 失败</text>
+    <rect x="56" y="472" width="220" height="24" rx="5" fill="#1B242E"/>
+    <circle cx="68" cy="484" r="3" fill="#F85149"/>
+    <text x="78" y="488" class="fg t11">TCP 重传</text>
+
+    <text x="56" y="522" class="muted t10 b">专家信息</text>
+    <text x="56" y="542" class="fg t11">⚠ 警告</text><text x="230" y="542" class="accent t11 mono">7</text>
+    <text x="56" y="562" class="fg t11">✕ 错误</text><text x="230" y="562" class="accent t11 mono">2</text>
+
+    <!-- Packet list -->
+    <rect x="292" y="186" width="816" height="304" fill="#0F141B"/>
+    <rect x="292" y="186" width="816" height="28" fill="#1B242E"/>
+    <text x="304" y="205" class="muted t10 b">No.</text>
+    <text x="350" y="205" class="muted t10 b">Time</text>
+    <text x="452" y="205" class="muted t10 b">Source</text>
+    <text x="592" y="205" class="muted t10 b">Destination</text>
+    <text x="742" y="205" class="muted t10 b">Protocol</text>
+    <text x="822" y="205" class="muted t10 b">Len</text>
+    <text x="872" y="205" class="muted t10 b">Info</text>
+    <line x1="292" y1="214" x2="1108" y2="214" class="border"/>
+
+    <!-- rows -->
+    <g class="mono t11">
+      <rect x="292" y="216" width="816" height="22" fill="#151C24"/>
+      <text x="304" y="231" class="muted">1</text><text x="350" y="231" class="fg">0.000000</text>
+      <text x="452" y="231" class="fg">10.0.0.1</text><text x="592" y="231" class="fg">93.184.216.34</text>
+      <text x="742" y="231" fill="#58A6FF" class="tag">TCP</text><text x="822" y="231" class="fg">74</text>
+      <text x="872" y="231" class="muted">49152 → 80 [SYN] Seq=0</text>
+
+      <rect x="292" y="238" width="816" height="22" fill="#0F141B"/>
+      <text x="304" y="253" class="muted">2</text><text x="350" y="253" class="fg">0.010000</text>
+      <text x="452" y="253" class="fg">93.184.216.34</text><text x="592" y="253" class="fg">10.0.0.1</text>
+      <text x="742" y="253" fill="#58A6FF" class="tag">TCP</text><text x="822" y="253" class="fg">74</text>
+      <text x="872" y="253" class="muted">80 → 49152 [SYN, ACK] Seq=0</text>
+
+      <rect x="292" y="260" width="816" height="22" fill="#151C24"/>
+      <text x="304" y="275" class="muted">3</text><text x="350" y="275" class="fg">0.020000</text>
+      <text x="452" y="275" class="fg">10.0.0.1</text><text x="592" y="275" class="fg">93.184.216.34</text>
+      <text x="742" y="275" fill="#58A6FF" class="tag">TCP</text><text x="822" y="275" class="fg">66</text>
+      <text x="872" y="275" class="muted">49152 → 80 [ACK] Seq=1</text>
+
+      <rect x="292" y="282" width="816" height="22" fill="#D299221A"/>
+      <text x="304" y="297" class="muted">4</text><text x="350" y="297" class="fg">0.030000</text>
+      <text x="452" y="297" class="fg">10.0.0.1</text><text x="592" y="297" class="fg">93.184.216.34</text>
+      <text x="742" y="297" fill="#D29922" class="tag">HTTP</text><text x="822" y="297" class="fg">139</text>
+      <text x="872" y="297" class="fg">GET /index.html</text>
+
+      <rect x="292" y="304" width="816" height="22" fill="#0F141B"/>
+      <text x="304" y="319" class="muted">5</text><text x="350" y="319" class="fg">0.100000</text>
+      <text x="452" y="319" class="fg">93.184.216.34</text><text x="592" y="319" class="fg">10.0.0.1</text>
+      <text x="742" y="319" fill="#D29922" class="tag">HTTP</text><text x="822" y="319" class="fg">486</text>
+      <text x="872" y="319" class="fg">HTTP/1.1 200 OK (text/html)</text>
+
+      <rect x="292" y="326" width="816" height="22" fill="#151C24"/>
+      <text x="304" y="341" class="muted">6</text><text x="350" y="341" class="fg">0.120000</text>
+      <text x="452" y="341" class="fg">10.0.0.1</text><text x="592" y="341" class="fg">93.184.216.34</text>
+      <text x="742" y="341" fill="#58A6FF" class="tag">TCP</text><text x="822" y="341" class="fg">66</text>
+      <text x="872" y="341" class="muted">49152 → 80 [FIN, ACK] Seq=86</text>
+
+      <rect x="292" y="348" width="816" height="22" fill="#0F141B"/>
+      <text x="304" y="363" class="muted">7</text><text x="350" y="363" class="fg">0.130000</text>
+      <text x="452" y="363" class="fg">93.184.216.34</text><text x="592" y="363" class="fg">10.0.0.1</text>
+      <text x="742" y="363" fill="#58A6FF" class="tag">TCP</text><text x="822" y="363" class="fg">66</text>
+      <text x="872" y="363" class="muted">80 → 49152 [FIN, ACK] Seq=115</text>
+
+      <rect x="292" y="370" width="816" height="22" fill="#BC8CFF1A"/>
+      <text x="304" y="385" class="muted">8</text><text x="350" y="385" class="fg">0.200000</text>
+      <text x="452" y="385" class="fg">10.0.0.1</text><text x="592" y="385" class="fg">8.8.8.8</text>
+      <text x="742" y="385" fill="#BC8CFF" class="tag">DNS</text><text x="822" y="385" class="fg">78</text>
+      <text x="872" y="385" class="fg">Standard query 0x1234 A example.com</text>
+
+      <rect x="292" y="392" width="816" height="22" fill="#151C24"/>
+      <text x="304" y="407" class="muted">9</text><text x="350" y="407" class="fg">0.210000</text>
+      <text x="452" y="407" class="fg">8.8.8.8</text><text x="592" y="407" class="fg">10.0.0.1</text>
+      <text x="742" y="407" fill="#BC8CFF" class="tag">DNS</text><text x="822" y="407" class="fg">94</text>
+      <text x="872" y="407" class="fg">Standard query response 0x1234 A</text>
+
+      <rect x="292" y="414" width="816" height="22" fill="#0F141B"/>
+      <text x="304" y="429" class="muted">10</text><text x="350" y="429" class="fg">0.220000</text>
+      <text x="452" y="429" class="fg">10.0.0.1</text><text x="592" y="429" class="fg">151.101.1.69</text>
+      <text x="742" y="429" fill="#F778BA" class="tag">TLS</text><text x="822" y="429" class="fg">571</text>
+      <text x="872" y="429" class="fg">Client Hello (SNI=example.com)</text>
+    </g>
+
+    <!-- selection -->
+    <rect x="292" y="282" width="816" height="22" fill="none" stroke="#FFA726"/>
+
+    <!-- Detail -->
+    <rect x="292" y="490" width="816" height="168" fill="#151C24"/>
+    <line x1="292" y1="490" x2="1108" y2="490" class="border"/>
+    <rect x="292" y="490" width="816" height="26" fill="#1B242E"/>
+    <text x="304" y="508" class="fg t11 b">▾ Frame 4: 139 bytes on wire (1112 bits), 139 bytes captured</text>
+    <text x="1060" y="508" class="muted t10">EK</text>
+
+    <g class="mono t11">
+      <text x="310" y="534" class="muted">▸</text><text x="324" y="534" class="fg">Frame 4: 139 bytes on wire (1112 bits), 139 bytes captured</text>
+      <text x="310" y="554" class="muted">▾</text><text x="324" y="554" class="fg">Ethernet II, Src: CIMSYS_33:44:55, Dst: 66:77:88:99:aa:bb</text>
+      <text x="334" y="572" class="muted">Destination: 66:77:88:99:aa:bb</text>
+      <text x="334" y="590" class="muted">Source: 00:11:22:33:44:55</text>
+      <text x="334" y="608" class="muted">Type: IPv4 (0x0800)</text>
+      <text x="310" y="628" class="muted">▾</text><text x="324" y="628" class="fg">Internet Protocol Version 4, Src: 10.0.0.1, Dst: 93.184.216.34</text>
+      <text x="334" y="646" class="muted">Time to Live: 64</text>
+    </g>
+
+    <!-- Bytes -->
+    <rect x="292" y="658" width="816" height="132" fill="#0F141B"/>
+    <line x1="292" y1="658" x2="1108" y2="658" class="border"/>
+    <rect x="292" y="658" width="816" height="26" fill="#1B242E"/>
+    <text x="304" y="676" class="fg t11 b">字节视图</text>
+    <text x="1010" y="676" class="muted t10">139 bytes · offset 0</text>
+
+    <g class="mono t11" fill="#9EACBA">
+      <text x="304" y="702">0000</text><text x="352" y="702" fill="#F2F6FA">66 77 88 99 aa bb 00 11  22 33 44 55 08 00 45 00</text><text x="760" y="702" fill="#58A6FF">fw......"3DU..E.</text>
+      <text x="304" y="720">0010</text><text x="352" y="720" fill="#F2F6FA">00 7d 00 01 40 00 40 06  00 00 0a 00 00 01 5d b8</text><text x="760" y="720" fill="#58A6FF">.}..@.@.......].</text>
+      <text x="304" y="738">0020</text><text x="352" y="738" fill="#F2F6FA">d8 22 c0 00 00 50 00 00  03 e9 00 00 00 01 50 18</text><text x="760" y="738" fill="#58A6FF">."...P........P.</text>
+      <text x="304" y="756">0030</text><text x="352" y="756" fill="#F2F6FA">fa f0 00 00 00 00 47 45  54 20 2f 69 6e 64 65 78</text><text x="760" y="756" fill="#FFA726">......GET /index</text>
+      <text x="304" y="774">0040</text><text x="352" y="774" fill="#F2F6FA">2e 68 74 6d 6c 20 48 54  54 50 2f 31 2e 31 0d 0a</text><text x="760" y="774" fill="#FFA726">.html HTTP/1.1..</text>
+    </g>
+
+    <!-- AI panel -->
+    <rect x="1108" y="186" width="292" height="604" fill="#151C24"/>
+    <line x1="1108" y1="186" x2="1108" y2="790" class="border"/>
+    <rect x="1108" y="186" width="292" height="40" fill="#1B242E"/>
+    <text x="1124" y="211" class="fg t12 b">AI 助手</text>
+    <text x="1360" y="211" class="muted t14">×</text>
+    <rect x="1240" y="196" width="108" height="20" rx="4" fill="#0F141B" stroke="#2A3644"/>
+    <text x="1250" y="210" class="muted t10">deepseek-chat ▾</text>
+
+    <!-- context chips -->
+    <rect x="1124" y="238" width="74" height="20" rx="10" fill="#FFA72622" stroke="#FFA72666"/>
+    <text x="1134" y="252" class="accent t10">capture</text>
+    <rect x="1206" y="238" width="102" height="20" rx="10" fill="#58A6FF22" stroke="#58A6FF66"/>
+    <text x="1216" y="252" fill="#58A6FF" class="t10">tcp.port==443</text>
+    <rect x="1316" y="238" width="58" height="20" rx="10" fill="#9EACBA22" stroke="#9EACBA66"/>
+    <text x="1326" y="252" class="muted t10">#4</text>
+
+    <!-- chat -->
+    <rect x="1124" y="274" width="252" height="44" rx="8" fill="#1B242E"/>
+    <text x="1136" y="292" class="muted t11">这个 HTTP 请求为什么慢？</text>
+    <text x="1136" y="308" class="muted t10">选中包 #4 · 0.03s</text>
+
+    <rect x="1124" y="330" width="252" height="130" rx="8" fill="#0F141B" stroke="#2A3644"/>
+    <text x="1136" y="350" class="fg t11">这个请求本身只用了 10 ms，</text>
+    <text x="1136" y="368" class="fg t11">慢在服务端响应：</text>
+    <text x="1136" y="390" class="accent t10 mono">packet_query</text>
+    <text x="1136" y="406" class="muted t10 mono">tcp.stream eq 0 &amp;&amp; http</text>
+    <text x="1136" y="426" class="muted t10">2 个请求，RTT 70 ms</text>
+    <text x="1136" y="446" class="muted t10">建议检查上游 93.184.216.34</text>
+
+    <rect x="1124" y="474" width="252" height="28" rx="6" fill="#1B242E" stroke="#2A3644"/>
+    <text x="1136" y="493" class="fg t11">继续追问…</text>
+    <text x="1356" y="493" class="accent t14">↑</text>
+
+    <text x="1124" y="530" class="muted t10 b">快捷指令</text>
+    <text x="1124" y="550" class="fg t11">解释这个包</text>
+    <text x="1124" y="570" class="fg t11">生成过滤表达式</text>
+    <text x="1124" y="590" class="fg t11">找出重传最多的流</text>
+    <text x="1124" y="610" class="fg t11">DNS 解析失败的原因</text>
+
+    <text x="1124" y="760" class="muted t9">AI 可能出错，请核对包号与字段。</text>
+
+    <!-- status bar -->
+    <rect x="40" y="790" width="1360" height="70" fill="#151C24"/>
+    <line x1="40" y1="790" x2="1400" y2="790" class="border"/>
+    <text x="56" y="814" class="fg t11">1,000,000 packets</text>
+    <text x="178" y="814" class="muted t11">· 显示 12,345</text>
+    <text x="292" y="814" class="muted t11">· 丢弃 0</text>
+    <text x="376" y="814" class="muted t11">· 12.3 MB/s</text>
+    <text x="480" y="814" class="accent t11">● MCP :8787</text>
+    <text x="596" y="814" class="muted t11">· DuckDB 1.x · 4 threads</text>
+    <text x="1330" y="814" class="muted t11">中文</text>
+
+    <text x="56" y="840" class="muted t10">导入完成 · 1.0 GB pcapng · DB 1.4 GB · 查询 18 ms</text>
+
+    <!-- footer hints -->
+    <text x="56" y="878" class="muted t9">SharkQL UI wireframe · Shark Dark · 1440×900 · 设计稿 M0</text>
+  </g>
+</svg>

@@ -1,0 +1,27 @@
+[package]
+name = "sharkql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+env_logger.workspace = true
+gpui-kit.workspace = true
+log.workspace = true
+sharkql-api = { path = "../../crates/api" }
+sharkql-engine = { path = "../../crates/engine" }
+sharkql-kernel = { path = "../../crates/kernel" }
+sharkql-mcp = { path = "../../crates/mcp" }
+sharkql-ui = { path = "../../crates/ui" }
+serde_json.workspace = true
+ureq.workspace = true
+
+[[bin]]
+name = "sharkql-mcp"
+path = "src/bin/mcp_bridge.rs"
+
+[build-dependencies]
+winresource = "0.1"

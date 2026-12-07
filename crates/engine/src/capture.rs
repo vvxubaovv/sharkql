@@ -1,0 +1,549 @@
+//! tshark discovery, EK import, and the capture facade.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context as _, Result};
+use async_channel::Sender;
+use sharkql_api::{
+    Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent, QueryResult, Settings,
+    StreamProtocol,
+};
+use wait_timeout::ChildExt;
+
+use crate::filter::{self, CompiledFilter, FilterError};
+use crate::store::Store;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub struct Dissector {
+    path: Option<PathBuf>,
+    version: String,
+    error: Option<String>,
+}
+
+impl Dissector {
+    pub fn locate(settings: &Settings) -> Self {
+        let explicit = settings
+            .tshark_path()
+            .filter(|path| !path.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.exists());
+
+        let mut candidates = Vec::new();
+        if let Some(path) = explicit {
+            candidates.push(path);
+        }
+        if let Ok(path) = std::env::var("TSHARK_PATH") {
+            let path = PathBuf::from(path);
+            if path.exists() {
+                candidates.push(path);
+            }
+        }
+        // Search PATH in-process. Spawning `where.exe` at startup creates a
+        // console window flash and adds a process round-trip on Windows.
+        if let Some(path) = find_on_path("tshark.exe").or_else(|| find_on_path("tshark")) {
+            candidates.push(path);
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\Wireshark\tshark.exe"));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Wireshark\tshark.exe",
+        ));
+
+        if let Some(path) = candidates.into_iter().find(|path| path.exists()) {
+            // Do not run `tshark -v` on the UI startup path; it adds latency
+            // (and a process launch) just to display a version nobody needs
+            // until diagnostics are opened.
+            return Self {
+                path: Some(path),
+                version: "detected".into(),
+                error: None,
+            };
+        }
+
+        Self {
+            path: None,
+            version: "not found".into(),
+            error: Some(
+                "tshark.exe not found. Install Wireshark or set its path in Settings.".into(),
+            ),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Run tshark's PDML output for a one-frame pcap.
+    pub fn pdml(&self, pcap: &Path) -> Result<String> {
+        let tshark = self.path.as_deref().ok_or_else(|| {
+            anyhow!(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "tshark missing".into()))
+        })?;
+        let mut command = Command::new(tshark);
+        command
+            .arg("-n")
+            .arg("-r")
+            .arg(pcap)
+            .arg("-T")
+            .arg("pdml")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("TZ", "UTC")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("run {} -T pdml", tshark.display()))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("tshark PDML stdout unavailable"))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("tshark PDML stderr unavailable"))?;
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stdout.read_to_end(&mut buffer);
+            buffer
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stderr.read_to_end(&mut buffer);
+            buffer
+        });
+
+        let status = child.wait_timeout(Duration::from_secs(15))?;
+        let timed_out = status.is_none();
+        if timed_out {
+            let _ = child.kill();
+        }
+        let status = match status {
+            Some(status) => status,
+            None => child.wait()?,
+        };
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+        if timed_out {
+            return Err(anyhow!("tshark PDML timed out after 15s"));
+        }
+        if !status.success() {
+            return Err(anyhow!(
+                "tshark PDML failed ({}): {}",
+                status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or("no diagnostics")
+            ));
+        }
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    pub fn import_file(
+        &self,
+        path: &Path,
+        events: &Sender<ImportEvent>,
+        mut on_batch: impl FnMut(Vec<FrameRow>) -> Result<()>,
+    ) -> Result<u64> {
+        let tshark = self.path.as_deref().ok_or_else(|| {
+            anyhow!(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "tshark missing".into()))
+        })?;
+
+        let _ = events.try_send(ImportEvent::Started {
+            path: path.display().to_string(),
+        });
+
+        let mut command = Command::new(tshark);
+        command
+            .arg("-n")
+            .arg("-r")
+            .arg(path)
+            .arg("-T")
+            .arg("ek")
+            .arg("-x")
+            .arg("-l")
+            .arg("-B")
+            .arg("64")
+            .arg("-o")
+            .arg("tcp.desegment_tcp_streams:TRUE")
+            .arg("-o")
+            .arg("ip.defragment:TRUE")
+            .arg("-o")
+            .arg("tcp.analyze_sequence_numbers:TRUE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+
+        let started = Instant::now();
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("spawn {}", tshark.display()))?;
+
+        let stderr = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.read_to_string(&mut text);
+            }
+            text
+        });
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("tshark stdout is unavailable"))?;
+        let reader = BufReader::new(stdout);
+
+        let mut batch = Vec::with_capacity(1024);
+        let mut total = 0u64;
+        let mut batch_frames = 0u64;
+
+        for line in reader.lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() || !line.contains("\"layers\"") {
+                continue;
+            }
+            let value: serde_json::Value = match serde_json::from_str(line) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let Some(layers) = value.get("layers") else {
+                continue;
+            };
+            if let Some(row) = crate::ek::parse_layers(layers, total as i64 + 1) {
+                total += 1;
+                batch_frames += 1;
+                batch.push(row);
+                if batch.len() >= 1024 {
+                    on_batch(std::mem::take(&mut batch))?;
+                    let _ = events.try_send(ImportEvent::Progress { frames: total });
+                    batch_frames = 0;
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            on_batch(batch)?;
+        }
+
+        let status = child.wait()?;
+        let stderr_text = stderr_thread.join().unwrap_or_default();
+        if !status.success() {
+            let detail = stderr_text
+                .lines()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(anyhow!(
+                "tshark exited with {}: {}",
+                status.code().unwrap_or(-1),
+                detail
+            ));
+        }
+        if total == 0 {
+            return Err(anyhow!(
+                "tshark produced no packets ({} )",
+                stderr_text.lines().last().unwrap_or("no diagnostics")
+            ));
+        }
+
+        let _ = batch_frames;
+        let _ = events.try_send(ImportEvent::Finished {
+            frames: total,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+        Ok(total)
+    }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+pub struct FilterService;
+
+impl FilterService {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+
+    pub fn compile(&self, input: &str) -> Result<CompiledFilter, FilterError> {
+        filter::compile(input)
+    }
+}
+
+pub struct CaptureManager {
+    dissector: Arc<Dissector>,
+    store: Arc<Store>,
+    filter: Arc<FilterService>,
+    current: parking_lot::Mutex<Option<PathBuf>>,
+    importing: Arc<AtomicBool>,
+}
+
+impl CaptureManager {
+    pub fn new(
+        dissector: Arc<Dissector>,
+        store: Arc<Store>,
+        filter: Arc<FilterService>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            dissector,
+            store,
+            filter,
+            current: parking_lot::Mutex::new(None),
+            importing: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn cache_path(&self, source: &Path) -> PathBuf {
+        let root = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("SharkQL")
+            .join("captures");
+        let stem = source
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("capture");
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        root.join(format!("{stem}-{stamp}.duckdb"))
+    }
+}
+
+impl sharkql_api::CaptureApi for CaptureManager {
+    fn open_file(&self, path: PathBuf, events: Sender<ImportEvent>) -> Result<()> {
+        if self.importing.load(Ordering::SeqCst) {
+            return Err(anyhow!("an import is already running"));
+        }
+        if self.dissector.path().is_none() {
+            return Err(anyhow!(
+                "{}",
+                self.dissector.error().unwrap_or("tshark is not available")
+            ));
+        }
+
+        let database = self.cache_path(&path);
+        self.store.open(&database)?;
+        *self.current.lock() = Some(path.clone());
+        self.importing.store(true, Ordering::SeqCst);
+
+        let dissector = self.dissector.clone();
+        let store = self.store.clone();
+        let events_for_thread = events.clone();
+        let path_for_thread = path.clone();
+        let importing = self.importing.clone();
+
+        std::thread::Builder::new()
+            .name("sharkql-import".into())
+            .spawn(move || {
+                let result = dissector.import_file(&path_for_thread, &events_for_thread, |batch| {
+                    store.insert_batch(&batch)
+                });
+                let _ = store.finish_import();
+                importing.store(false, Ordering::SeqCst);
+                if let Err(error) = result {
+                    let _ = events_for_thread.try_send(ImportEvent::Failed {
+                        message: error.to_string(),
+                    });
+                }
+            })?;
+
+        Ok(())
+    }
+
+    fn query(&self, filter: &str, offset: usize, limit: usize) -> Result<QueryResult> {
+        let compiled = self
+            .filter
+            .compile(filter)
+            .map_err(|error| anyhow!(error.to_string()))?;
+        self.store.query(&compiled, offset, limit)
+    }
+
+    fn detail(&self, frame_no: i64) -> Result<FrameDetail> {
+        self.store.detail(frame_no)
+    }
+
+    fn filter_sql(&self, filter: &str) -> Result<String> {
+        let compiled = self
+            .filter
+            .compile(filter)
+            .map_err(|error| anyhow!(error.to_string()))?;
+        Ok(compiled.preview_sql("frames", 1000))
+    }
+
+    fn exact_detail(&self, frame_no: i64) -> Result<ExactDetail> {
+        let (raw, ts_epoch_ns, encap_type) = self.store.frame_info(frame_no)?;
+        let pcap = build_pcap(pcap_linktype(encap_type), ts_epoch_ns, &raw);
+        let temp = tempfile::Builder::new()
+            .prefix("sharkql-pdml-")
+            .suffix(".pcap")
+            .tempfile()
+            .context("create PDML temp pcap")?;
+        std::fs::write(temp.path(), pcap).context("write PDML temp pcap")?;
+        let xml = self.dissector.pdml(temp.path())?;
+        crate::pdml::parse(&xml, frame_no, raw)
+    }
+
+    fn follow_stream(&self, protocol: StreamProtocol, stream_id: i64) -> Result<FollowStream> {
+        self.store.follow_stream(protocol, stream_id)
+    }
+
+    fn frame_count(&self) -> Result<u64> {
+        self.store.frame_count()
+    }
+
+    fn current_path(&self) -> Option<PathBuf> {
+        self.current.lock().clone()
+    }
+
+    fn is_importing(&self) -> bool {
+        self.importing.load(Ordering::SeqCst)
+    }
+
+    fn close(&self) -> Result<()> {
+        if self.importing.load(Ordering::SeqCst) {
+            return Err(anyhow!("cannot close a capture while importing"));
+        }
+        *self.current.lock() = None;
+        self.store.close();
+        Ok(())
+    }
+}
+
+fn pcap_linktype(encap_type: u16) -> u32 {
+    match encap_type {
+        // WTAP_ENCAP_NULL (loopback) -> LINKTYPE_NULL.
+        15 => 0,
+        other => u32::from(other),
+    }
+}
+
+fn build_pcap(linktype: u32, ts_epoch_ns: i64, raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + 16 + raw.len());
+    out.extend_from_slice(&0xA1B2C3D4u32.to_le_bytes()); // little-endian microsecond pcap
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes()); // thiszone
+    out.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
+    out.extend_from_slice(&262_144u32.to_le_bytes()); // snaplen
+    out.extend_from_slice(&linktype.to_le_bytes());
+
+    let secs = ts_epoch_ns.div_euclid(1_000_000_000);
+    let usecs = ts_epoch_ns.rem_euclid(1_000_000_000) / 1_000;
+    out.extend_from_slice(&(secs as u32).to_le_bytes());
+    out.extend_from_slice(&(usecs as u32).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(raw);
+    out
+}
+
+pub struct DissectorPlugin;
+
+impl sharkql_kernel::Plugin for DissectorPlugin {
+    fn meta(&self) -> sharkql_kernel::PluginMeta {
+        sharkql_kernel::PluginMeta::new("dissector", "tshark dissector")
+            .description("Locates tshark and converts EK JSON to capture rows")
+    }
+
+    fn inject(&self) -> &'static [sharkql_kernel::ServiceKey] {
+        &[sharkql_api::services::SETTINGS]
+    }
+
+    fn apply(&self, ctx: sharkql_kernel::Context, _config: serde_json::Value) -> Result<()> {
+        let settings = ctx.require::<Settings>(sharkql_api::services::SETTINGS)?;
+        let dissector = Arc::new(Dissector::locate(&settings));
+        ctx.provide("dissector", dissector)?;
+        Ok(())
+    }
+}
+
+pub struct StorePlugin;
+
+impl sharkql_kernel::Plugin for StorePlugin {
+    fn meta(&self) -> sharkql_kernel::PluginMeta {
+        sharkql_kernel::PluginMeta::new("store", "DuckDB store")
+            .description("Embedded per-capture DuckDB storage")
+    }
+
+    fn apply(&self, ctx: sharkql_kernel::Context, _config: serde_json::Value) -> Result<()> {
+        ctx.provide("store", Store::new())?;
+        Ok(())
+    }
+}
+
+pub struct FilterPlugin;
+
+impl sharkql_kernel::Plugin for FilterPlugin {
+    fn meta(&self) -> sharkql_kernel::PluginMeta {
+        sharkql_kernel::PluginMeta::new("filter", "Display filter compiler")
+            .description("Wireshark display filter subset -> DuckDB SQL")
+    }
+
+    fn apply(&self, ctx: sharkql_kernel::Context, _config: serde_json::Value) -> Result<()> {
+        ctx.provide("filter", FilterService::new())?;
+        Ok(())
+    }
+}
+
+pub struct CapturePlugin;
+
+impl sharkql_kernel::Plugin for CapturePlugin {
+    fn meta(&self) -> sharkql_kernel::PluginMeta {
+        sharkql_kernel::PluginMeta::new("capture-manager", "Capture manager")
+            .description("Opens files, runs imports, and exposes capture queries")
+    }
+
+    fn inject(&self) -> &'static [sharkql_kernel::ServiceKey] {
+        &[
+            sharkql_api::services::SETTINGS,
+            "dissector",
+            "store",
+            "filter",
+        ]
+    }
+
+    fn apply(&self, ctx: sharkql_kernel::Context, _config: serde_json::Value) -> Result<()> {
+        let dissector = (*ctx.require::<Arc<Dissector>>("dissector")?).clone();
+        let store = (*ctx.require::<Arc<Store>>("store")?).clone();
+        let filter = (*ctx.require::<Arc<FilterService>>("filter")?).clone();
+        let manager = CaptureManager::new(dissector, store, filter);
+        ctx.provide(sharkql_api::services::CAPTURES, Captures(manager))?;
+        Ok(())
+    }
+}

@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/sharkql",
+    "crates/api",
+    "crates/engine",
+    "crates/kernel",
+    "crates/mcp",
+    "crates/ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+async-channel = "2"
+chrono = "0.4"
+directories = "6"
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+env_logger = "0.11"
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+keyring = { version = "3", features = ["windows-native"] }
+log = "0.4"
+parking_lot = "0.12"
+pulldown-cmark = "0.13"
+quick-xml = "0.41"
+rand = "0.9"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+thiserror = "2"
+tiny_http = "0.12"
+toml = "0.8"
+tracing = "0.1"
+wait-timeout = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = "3"
+
+[profile.dev]
+opt-level = 0
+debug = 1
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

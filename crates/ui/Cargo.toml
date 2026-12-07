@@ -1,0 +1,24 @@
+[package]
+name = "sharkql-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
+gpui-kit.workspace = true
+keyring.workspace = true
+log.workspace = true
+pulldown-cmark.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sharkql-api = { path = "../api" }
+sharkql-kernel = { path = "../kernel" }
+sharkql-mcp = { path = "../mcp" }
+toml.workspace = true
+ureq.workspace = true

@@ -1,0 +1,2690 @@
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::component::button::*;
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::ClipboardItem;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use serde_json::Value;
+use sharkql_api::{
+    Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent, StreamProtocol,
+};
+use sharkql_kernel::{Context as KernelContext, Plugin, PluginMeta};
+use sharkql_mcp::{McpStatus, McpTools};
+
+use crate::assistant::{run_agent, AiMessage, AssistantConfig};
+use crate::i18n::{I18n, Language};
+use crate::settings::SettingsStore;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Main,
+    Settings,
+    Follow,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResizeKind {
+    Assistant,
+    DetailBytes,
+}
+
+#[derive(Clone, Copy)]
+struct ResizeState {
+    kind: ResizeKind,
+    start_x: f32,
+    start_y: f32,
+    start_value: f32,
+}
+
+struct ResizeDrag;
+
+struct ResizeDragPreview;
+
+impl Render for ResizeDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+pub struct WorkbenchView {
+    settings: std::sync::Arc<SettingsStore>,
+    capture: std::sync::Arc<dyn sharkql_api::CaptureApi>,
+    i18n: Rc<I18n>,
+    filter_input: Entity<InputState>,
+    ai_base_input: Entity<InputState>,
+    ai_model_input: Entity<InputState>,
+    ai_key_input: Entity<InputState>,
+    tshark_input: Entity<InputState>,
+    rows: Rc<Vec<FrameRow>>,
+    total: u64,
+    filtered: u64,
+    query_ms: u64,
+    sql_preview: Option<String>,
+    sql_copied: bool,
+    selected: Option<usize>,
+    detail: Option<FrameDetail>,
+    exact: Option<ExactDetail>,
+    exact_loading: bool,
+    exact_error: Option<String>,
+    collapsed_exact: std::collections::HashSet<usize>,
+    selected_exact: Option<usize>,
+    follow: Option<FollowStream>,
+    follow_text: String,
+    follow_protocol: StreamProtocol,
+    follow_stream_id: Option<i64>,
+    follow_loading: bool,
+    follow_error: Option<String>,
+    mcp_tools: Option<McpTools>,
+    mcp_status: Option<std::sync::Arc<parking_lot::Mutex<McpStatus>>>,
+    assistant_open: bool,
+    assistant_width: f32,
+    assistant_has_key: bool,
+    detail_bytes_height: f32,
+    resize: Option<ResizeState>,
+    assistant_input: Entity<TextareaState>,
+    assistant_messages: Vec<AiMessage>,
+    assistant_loading: bool,
+    assistant_error: Option<String>,
+    error: Option<String>,
+    screen: Screen,
+    importing: bool,
+    import_frames: u64,
+    ai_template: String,
+    theme_mode: ThemeMode,
+    settings_status: Option<String>,
+}
+
+impl WorkbenchView {
+    pub fn new(ctx: &KernelContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = ctx
+            .require::<std::sync::Arc<SettingsStore>>("settings.store")
+            .expect("settings plugin must be active");
+        let settings = (*settings).clone();
+        let captures = ctx
+            .require::<Captures>(sharkql_api::services::CAPTURES)
+            .expect("capture plugin must be active");
+        let i18n = ctx
+            .require::<I18n>("i18n")
+            .expect("i18n plugin must be active");
+
+        let config = settings.config();
+        let theme_mode = if config.theme.eq_ignore_ascii_case("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        let filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n.t("filter.placeholder")));
+        let ai_base_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(config.ai.base_url.clone()));
+        let ai_model_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(config.ai.model.clone()));
+        let ai_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(i18n.t("settings.api_key_hint"))
+        });
+        let tshark_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(config.tshark_path.clone().unwrap_or_default())
+        });
+        let assistant_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder(i18n.t("assistant.placeholder")));
+        let mcp_tools = ctx
+            .require::<McpTools>("mcp.tools")
+            .ok()
+            .map(|tools| (*tools).clone());
+        let mcp_status = ctx
+            .require::<std::sync::Arc<parking_lot::Mutex<McpStatus>>>("mcp.status")
+            .ok()
+            .map(|status| (*status).clone());
+
+        apply_shark_theme(theme_mode, window, cx);
+        let assistant_has_key = settings
+            .load_api_key(&settings.config().ai.template)
+            .is_some_and(|key| !key.trim().is_empty());
+
+        let mut view = Self {
+            settings,
+            capture: captures.0.clone(),
+            i18n,
+            filter_input,
+            ai_base_input,
+            ai_model_input,
+            ai_key_input,
+            tshark_input,
+            rows: Rc::new(Vec::new()),
+            total: 0,
+            filtered: 0,
+            query_ms: 0,
+            sql_preview: None,
+            sql_copied: false,
+            selected: None,
+            detail: None,
+            exact: None,
+            exact_loading: false,
+            exact_error: None,
+            collapsed_exact: std::collections::HashSet::new(),
+            selected_exact: None,
+            follow: None,
+            follow_text: String::new(),
+            follow_protocol: StreamProtocol::Tcp,
+            follow_stream_id: None,
+            follow_loading: false,
+            follow_error: None,
+            mcp_tools,
+            mcp_status,
+            assistant_open: true,
+            assistant_width: 380.0,
+            assistant_has_key,
+            detail_bytes_height: 220.0,
+            resize: None,
+            assistant_input,
+            assistant_messages: Vec::new(),
+            assistant_loading: false,
+            assistant_error: None,
+            error: None,
+            screen: Screen::Main,
+            importing: false,
+            import_frames: 0,
+            ai_template: config.ai.template,
+            theme_mode,
+            settings_status: None,
+        };
+
+        // `sharkql <capture.pcapng>` opens the file directly. Useful for file
+        // association and for headless-ish smoke testing of the UI.
+        if let Some(path) = std::env::args().nth(1) {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                view.open_path(path, cx);
+            }
+        }
+
+        view
+    }
+
+    fn open_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Capture", &["pcap", "pcapng"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_path(path, cx);
+    }
+
+    fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.error = None;
+        self.screen = Screen::Main;
+        self.importing = true;
+        self.import_frames = 0;
+        self.rows = Rc::new(Vec::new());
+        self.detail = None;
+        self.exact = None;
+        self.exact_loading = false;
+        self.exact_error = None;
+        self.collapsed_exact.clear();
+        self.selected_exact = None;
+        self.selected = None;
+
+        let (tx, rx) = async_channel::unbounded();
+        if let Err(error) = self.capture.open_file(path, tx) {
+            self.importing = false;
+            self.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let done = matches!(
+                    event,
+                    ImportEvent::Finished { .. } | ImportEvent::Failed { .. }
+                );
+                this.update(cx, |this, cx| this.handle_import_event(event, cx))
+                    .ok();
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    fn handle_import_event(&mut self, event: ImportEvent, cx: &mut Context<Self>) {
+        match event {
+            ImportEvent::Started { .. } => {
+                self.importing = true;
+                self.import_frames = 0;
+            }
+            ImportEvent::Progress { frames } => {
+                self.import_frames = frames;
+            }
+            ImportEvent::Finished { frames, .. } => {
+                self.importing = false;
+                self.import_frames = frames;
+                self.start_query(cx);
+            }
+            ImportEvent::Failed { message } => {
+                self.importing = false;
+                self.error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_query(&mut self, cx: &mut Context<Self>) {
+        if self.importing {
+            return;
+        }
+        if self.capture.current_path().is_none() {
+            self.error = Some(self.i18n.t("error.no_capture").to_string());
+            cx.notify();
+            return;
+        }
+        let query = self.filter_input.read(cx).value().to_string();
+        let capture = self.capture.clone();
+        let preview = self.capture.filter_sql(&query).ok();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { capture.query(&query, 0, 20_000) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(result) => {
+                        this.rows = Rc::new(result.rows);
+                        this.total = result.total;
+                        this.filtered = result.filtered;
+                        this.query_ms = result.elapsed_ms;
+                        this.sql_preview = preview;
+                        this.sql_copied = false;
+                        this.error = None;
+                        this.selected = None;
+                        this.detail = None;
+                        this.exact = None;
+                        this.exact_loading = false;
+                        this.exact_error = None;
+                        this.collapsed_exact.clear();
+                        this.selected_exact = None;
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("{}: {error}", this.i18n.t("error.filter")));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.start_query(cx);
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(index).cloned() else {
+            return;
+        };
+        self.selected = Some(index);
+        self.exact = None;
+        self.exact_loading = true;
+        self.exact_error = None;
+        self.collapsed_exact.clear();
+        self.selected_exact = None;
+        match self.capture.detail(row.frame_no) {
+            Ok(detail) => {
+                self.detail = Some(detail);
+                self.error = None;
+                let capture = self.capture.clone();
+                let frame_no = row.frame_no;
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { capture.exact_detail(frame_no) })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        if this.detail.as_ref().map(|detail| detail.frame_no) != Some(frame_no) {
+                            return;
+                        }
+                        this.exact_loading = false;
+                        match result {
+                            Ok(exact) => {
+                                this.exact = Some(exact);
+                                this.exact_error = None;
+                            }
+                            Err(error) => {
+                                this.exact = None;
+                                this.exact_error = Some(error.to_string());
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.detail = None;
+                self.exact_loading = false;
+                self.error = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn selected_stream(&self) -> Option<(StreamProtocol, i64)> {
+        let row = self.selected.and_then(|index| self.rows.get(index))?;
+        if let Some(stream_id) = row.tcp_stream {
+            Some((StreamProtocol::Tcp, stream_id))
+        } else {
+            row.udp_stream
+                .map(|stream_id| (StreamProtocol::Udp, stream_id))
+        }
+    }
+
+    fn open_follow(&mut self, cx: &mut Context<Self>) {
+        let Some((protocol, stream_id)) = self.selected_stream() else {
+            return;
+        };
+        self.screen = Screen::Follow;
+        self.follow = None;
+        self.follow_text.clear();
+        self.follow_protocol = protocol;
+        self.follow_stream_id = Some(stream_id);
+        self.follow_loading = true;
+        self.follow_error = None;
+
+        let capture = self.capture.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { capture.follow_stream(protocol, stream_id) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.screen != Screen::Follow || this.follow_stream_id != Some(stream_id) {
+                    return;
+                }
+                this.follow_loading = false;
+                match result {
+                    Ok(stream) => {
+                        this.follow_text = follow_text(&this.i18n, &stream);
+                        this.follow = Some(stream);
+                        this.follow_error = None;
+                    }
+                    Err(error) => {
+                        this.follow = None;
+                        this.follow_text.clear();
+                        this.follow_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_follow(&mut self, cx: &mut Context<Self>) {
+        self.screen = Screen::Main;
+        cx.notify();
+    }
+
+    fn render_resize_handle(&self, kind: ResizeKind, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let vertical = kind == ResizeKind::Assistant;
+        let id = match kind {
+            ResizeKind::Assistant => "resize-assistant",
+            ResizeKind::DetailBytes => "resize-detail-bytes",
+        };
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .when(vertical, |handle| {
+                handle
+                    .w(px(8.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .child(div().w(px(1.)).h_full().bg(theme.colors.border))
+            })
+            .when(!vertical, |handle| {
+                handle
+                    .h(px(8.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .child(div().w_full().h(px(1.)).bg(theme.colors.border))
+            })
+            .bg(theme.colors.border.opacity(0.18))
+            .hover(|style| style.bg(theme.colors.accent.opacity(0.55)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let start_value = match kind {
+                        ResizeKind::Assistant => this.assistant_width,
+                        ResizeKind::DetailBytes => this.detail_bytes_height,
+                    };
+                    this.resize = Some(ResizeState {
+                        kind,
+                        start_x: f32::from(event.position.x),
+                        start_y: f32::from(event.position.y),
+                        start_value,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_drag(ResizeDrag, |_, _, _, cx| cx.new(|_| ResizeDragPreview))
+            .on_drag_move::<ResizeDrag>(cx.listener(
+                move |this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
+                    let Some(state) = this.resize else {
+                        return;
+                    };
+                    let dx = f32::from(event.event.position.x) - state.start_x;
+                    let dy = f32::from(event.event.position.y) - state.start_y;
+                    match state.kind {
+                        ResizeKind::Assistant => {
+                            this.assistant_width =
+                                (state.start_value - dx).clamp(300.0, 620.0);
+                        }
+                        ResizeKind::DetailBytes => {
+                            this.detail_bytes_height =
+                                (state.start_value - dy).clamp(120.0, 520.0);
+                        }
+                    }
+                    cx.notify();
+                },
+            ))
+    }
+
+    fn toggle_assistant(&mut self, cx: &mut Context<Self>) {
+        self.screen = Screen::Main;
+        self.assistant_open = !self.assistant_open;
+        self.assistant_error = None;
+        cx.notify();
+    }
+
+    fn close_assistant(&mut self, cx: &mut Context<Self>) {
+        self.assistant_open = false;
+        cx.notify();
+    }
+
+    fn copy_assistant_transcript(&self, cx: &mut Context<Self>) {
+        let text = self
+            .assistant_messages
+            .iter()
+            .filter(|message| message.role != "system")
+            .map(|message| format!("{}:\n{}\n", message.role, message.content))
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn new_assistant_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.assistant_messages.clear();
+        self.assistant_error = None;
+        self.assistant_loading = false;
+        self.assistant_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn send_assistant_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.assistant_input.update(cx, |state, cx| {
+            state.set_value(prompt, window, cx);
+        });
+        self.send_assistant(window, cx);
+    }
+
+    fn send_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.assistant_loading {
+            return;
+        }
+        let text = self.assistant_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.assistant_messages.push(AiMessage::user(text));
+        self.assistant_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.assistant_loading = true;
+        self.assistant_error = None;
+
+        let config = self.settings.config();
+        let mut api_key = self
+            .settings
+            .load_api_key(&config.ai.template)
+            .map(|key| normalize_api_key(&key))
+            .filter(|key| !key.is_empty());
+        if api_key.is_none() {
+            // The user may have typed a token in Settings but not pressed
+            // Save yet. Use that value for this request and persist it.
+            let typed = normalize_api_key(&self.ai_key_input.read(cx).value().to_string());
+            if !typed.is_empty() {
+                if let Err(error) = self.settings.save_api_key(&config.ai.template, &typed) {
+                    log::warn!("failed to persist AI API key: {error:#}");
+                }
+                api_key = Some(typed);
+            }
+        }
+        self.assistant_has_key = api_key.is_some();
+        log::info!(
+            "AI request template={} model={} key_present={}",
+            config.ai.template,
+            config.ai.model,
+            api_key.is_some()
+        );
+        let known_hosted = config.ai.base_url.contains("api.deepseek.com")
+            || config.ai.base_url.contains("api.openai.com");
+        if api_key.is_none() && known_hosted {
+            self.assistant_loading = false;
+            self.assistant_error = Some(self.i18n.t("assistant.missing_key").to_string());
+            cx.notify();
+            return;
+        }
+        let ai = AssistantConfig {
+            base_url: config.ai.base_url,
+            model: config.ai.model,
+            api_key,
+        };
+        let tools = self.mcp_tools.clone();
+        let history = self.assistant_messages.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { run_agent(&ai, tools, history) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.assistant_loading = false;
+                match result {
+                    Ok(messages) => {
+                        this.assistant_messages = messages;
+                        this.assistant_error = None;
+                    }
+                    Err(error) => {
+                        log::error!("AI request failed: {error:#}");
+                        this.assistant_error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_capture(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.capture.close() {
+            self.error = Some(error.to_string());
+        } else {
+            self.rows = Rc::new(Vec::new());
+            self.total = 0;
+            self.filtered = 0;
+            self.detail = None;
+            self.exact = None;
+            self.exact_loading = false;
+            self.exact_error = None;
+            self.collapsed_exact.clear();
+            self.selected_exact = None;
+            self.selected = None;
+            self.error = None;
+        }
+        cx.notify();
+    }
+
+    fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filter = self.i18n.t("filter.placeholder");
+        let key = self.i18n.t("settings.api_key_hint");
+        let assistant = self.i18n.t("assistant.placeholder");
+        self.filter_input.update(cx, |state, cx| {
+            state.set_placeholder(filter, window, cx);
+        });
+        self.ai_key_input.update(cx, |state, cx| {
+            state.set_placeholder(key, window, cx);
+        });
+        self.assistant_input.update(cx, |state, cx| {
+            state.set_placeholder(assistant, window, cx);
+        });
+    }
+
+    fn set_theme(&mut self, theme: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_mode = theme;
+        apply_shark_theme(theme, window, cx);
+        let _ = self.settings.set_theme(match theme {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        });
+        cx.notify();
+    }
+
+    fn choose_template(&mut self, template: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (base, model) = match template {
+            "deepseek" => ("https://api.deepseek.com/v1", "deepseek-chat"),
+            "openai" => ("https://api.openai.com/v1", "gpt-4o-mini"),
+            "ollama" => ("http://127.0.0.1:11434/v1", "qwen2.5:14b"),
+            _ => return,
+        };
+        self.ai_template = template.to_string();
+        self.ai_base_input.update(cx, |state, cx| {
+            state.set_value(base, window, cx);
+        });
+        self.ai_model_input.update(cx, |state, cx| {
+            state.set_value(model, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let base = self.ai_base_input.read(cx).value().to_string();
+        let model = self.ai_model_input.read(cx).value().to_string();
+        let key = self.ai_key_input.read(cx).value().to_string();
+        let tshark = self.tshark_input.read(cx).value().to_string();
+        let tshark = if tshark.trim().is_empty() {
+            None
+        } else {
+            Some(tshark)
+        };
+
+        let mut errors = Vec::new();
+        if let Err(error) = self.settings.set_ai(&self.ai_template, &base, &model) {
+            errors.push(error.to_string());
+        }
+        if let Err(error) = self.settings.set_tshark_path(tshark) {
+            errors.push(error.to_string());
+        }
+        if let Err(error) = self.settings.save_api_key(&self.ai_template, &key) {
+            errors.push(error.to_string());
+        }
+
+        self.assistant_has_key = self
+            .settings
+            .load_api_key(&self.ai_template)
+            .is_some_and(|key| !key.trim().is_empty());
+        self.settings_status = Some(if errors.is_empty() {
+            self.i18n.t("settings.saved").to_string()
+        } else {
+            errors.join("; ")
+        });
+        cx.notify();
+    }
+
+    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        div()
+            .h(px(52.))
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .bg(theme.colors.list_head)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .size(px(28.))
+                    .rounded(px(8.))
+                    .bg(rgb(0x0F141B))
+                    .text_color(rgb(0xFFA726))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Q"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.i18n.t("app.title")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme.colors.muted_foreground)
+                            .child(self.i18n.t("app.subtitle")),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("open")
+                    .primary()
+                    .label(self.i18n.t("action.open"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_file(window, cx))),
+            )
+            .when(self.capture.current_path().is_some(), |el| {
+                el.child(
+                    Button::new("close-capture")
+                        .outline()
+                        .label(self.i18n.t("action.close_capture"))
+                        .on_click(cx.listener(|this, _, _window, cx| this.close_capture(cx))),
+                )
+            })
+            .child({
+                let button = if self.assistant_open {
+                    Button::new("assistant").primary()
+                } else {
+                    Button::new("assistant").outline()
+                };
+                button
+                    .label(self.i18n.t("action.assistant"))
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_assistant(cx)))
+            })
+            .child(
+                Button::new("settings")
+                    .outline()
+                    .label(self.i18n.t("action.settings"))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.screen = Screen::Settings;
+                        this.settings_status = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_filterbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .bg(theme.colors.background)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(32.))
+                            .child(Input::new(&self.filter_input).w_full()),
+                    )
+                    .child(
+                        Button::new("apply")
+                            .primary()
+                            .label(self.i18n.t("action.apply"))
+                            .on_click(cx.listener(|this, _, _window, cx| this.start_query(cx))),
+                    )
+                    .child(
+                        Button::new("clear")
+                            .outline()
+                            .label(self.i18n.t("action.clear"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.clear_filter(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .child(
+                        div()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(self.i18n.t("filter.hint")),
+                    )
+                    .child(div().flex_1())
+                    .when(self.importing, |el| {
+                        el.child(div().text_color(theme.colors.accent).child(format!(
+                            "{} {} …",
+                            self.i18n.t("status.importing"),
+                            self.import_frames
+                        )))
+                    })
+                    .when(!self.importing && self.total > 0, |el| {
+                        el.child(
+                            div()
+                                .text_color(theme.colors.muted_foreground)
+                                .child(format!(
+                                    "{} {} / {} · {} ms",
+                                    self.i18n.t("status.filtered"),
+                                    self.filtered,
+                                    self.total,
+                                    self.query_ms
+                                )),
+                        )
+                    }),
+            )
+            .when_some(self.error.clone(), |el, error| {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.colors.danger)
+                        .child(error),
+                )
+            })
+            .when_some(self.sql_preview.clone(), |el, preview| {
+                let copy_text = preview.clone();
+                el.child(
+                    div()
+                        .p_2()
+                        .rounded(px(4.))
+                        .bg(theme.colors.list)
+                        .border_1()
+                        .border_color(theme.colors.border)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.))
+                                .text_color(theme.colors.muted_foreground)
+                                .child(format!("{}: {preview}", self.i18n.t("query.preview"))),
+                        )
+                        .child(
+                            Button::new("copy-sql")
+                                .outline()
+                                .label(if self.sql_copied {
+                                    self.i18n.t("action.copied")
+                                } else {
+                                    self.i18n.t("action.copy")
+                                })
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    this.sql_copied = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+    }
+
+    fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (background, foreground) = {
+            let theme = Theme::global(cx);
+            (theme.colors.background, theme.colors.foreground)
+        };
+        let welcome = self.total == 0 && !self.importing && self.capture.current_path().is_none();
+        let body = if welcome {
+            self.render_welcome(cx)
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .h_full()
+                .min_h(px(0.))
+                .child(self.render_packet_list(cx))
+                .child(self.render_detail(cx))
+                .into_any_element()
+        };
+        let filterbar = self.render_filterbar(cx);
+
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(background)
+            .text_color(foreground)
+            .child(self.render_topbar(cx));
+
+        if self.assistant_open {
+            let left = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .child(filterbar)
+                .child(body);
+            root
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(left)
+                        .child(self.render_resize_handle(ResizeKind::Assistant, cx))
+                        .child(self.render_assistant(cx)),
+                )
+                .child(self.render_statusbar(cx))
+                .into_any_element()
+        } else {
+            root
+                .child(filterbar)
+                .child(body)
+                .child(self.render_statusbar(cx))
+                .into_any_element()
+        }
+    }
+
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::global(cx);
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.i18n.t("welcome.title")),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(560.))
+                            .text_center()
+                            .text_size(px(12.))
+                            .text_color(theme.colors.muted_foreground)
+                            .child(self.i18n.t("welcome.hint")),
+                    ),
+            )
+            .child(
+                Button::new("welcome-open")
+                    .primary()
+                    .label(self.i18n.t("welcome.open"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_file(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_packet_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::global(cx);
+        let rows = self.rows.clone();
+        let view = cx.entity().downgrade();
+        let selected = self.selected;
+
+        div()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px_2()
+                    .bg(theme.colors.list_head)
+                    .border_b_1()
+                    .border_color(theme.colors.border)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.colors.muted_foreground)
+                    .child(header_cell(self.i18n.t("packets.no"), 64., true))
+                    .child(header_cell(self.i18n.t("packets.time"), 150., false))
+                    .child(header_cell(self.i18n.t("packets.source"), 170., false))
+                    .child(header_cell(self.i18n.t("packets.destination"), 170., false))
+                    .child(header_cell(self.i18n.t("packets.protocol"), 88., false))
+                    .child(header_cell(self.i18n.t("packets.length"), 64., true))
+                    .child(header_cell(self.i18n.t("packets.info"), 0., false)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_h(px(0.))
+                    .when(rows.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme.colors.muted_foreground)
+                                .text_size(px(12.))
+                                .child(if self.filtered == 0 && self.total > 0 {
+                                    self.i18n.t("packets.no_match")
+                                } else {
+                                    self.i18n.t("status.no_capture")
+                                }),
+                        )
+                    })
+                    .when(!rows.is_empty(), |el| {
+                        el.child(
+                            uniform_list("packets", rows.len(), move |range, _window, cx| {
+                                let theme = Theme::global(cx);
+                                let view = view.clone();
+                                range
+                                    .map(|index| {
+                                        render_packet_row(
+                                            &rows[index],
+                                            index,
+                                            selected == Some(index),
+                                            theme,
+                                            view.clone(),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .h_full(),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::global(cx);
+        let mut panel = div()
+            .w(px(if self.assistant_open { 340. } else { 420. }))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.list)
+            .border_l_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .h(px(32.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .bg(theme.colors.list_head)
+                    .border_b_1()
+                    .border_color(theme.colors.border)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .justify_between()
+                    .child(match &self.detail {
+                        Some(detail) => {
+                            let mode = if self.exact.is_some() {
+                                format!(" · {}", self.i18n.t("detail.exact"))
+                            } else if self.exact_loading {
+                                format!(" · {}", self.i18n.t("detail.exact_loading"))
+                            } else {
+                                String::new()
+                            };
+                            format!("{} {}{mode}", self.i18n.t("detail.frame"), detail.frame_no)
+                        }
+                        None => self.i18n.t("detail.title").to_string(),
+                    })
+                    .when_some(self.selected_stream(), |el, (protocol, _stream)| {
+                        let label = match protocol {
+                            StreamProtocol::Tcp => self.i18n.t("action.follow_tcp"),
+                            StreamProtocol::Udp => self.i18n.t("action.follow_udp"),
+                        };
+                        el.child(
+                            Button::new("follow-stream")
+                                .outline()
+                                .label(label)
+                                .on_click(cx.listener(|this, _, _window, cx| this.open_follow(cx))),
+                        )
+                    }),
+            );
+
+        let body = if let Some(detail) = &self.detail {
+            if let Some(exact) = &self.exact {
+                self.render_exact(exact, cx)
+            } else {
+                let mut content = div().flex().flex_col().gap_2().p_3().text_size(px(12.));
+                for layer in &detail.layers {
+                    let mut layer_block = div().flex().flex_col().gap_1().child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.colors.accent)
+                            .child(layer.name.to_ascii_uppercase()),
+                    );
+                    for field in &layer.fields {
+                        layer_block = layer_block.child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(150.))
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(theme.colors.muted_foreground)
+                                        .overflow_hidden()
+                                        .child(field.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_size(px(11.))
+                                        .overflow_hidden()
+                                        .child(field.value.clone()),
+                                ),
+                        );
+                    }
+                    content = content.child(layer_block);
+                }
+                if let Some(error) = &self.exact_error {
+                    content = content.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme.colors.danger)
+                            .child(format!("{}: {error}", self.i18n.t("detail.exact_error"))),
+                    );
+                }
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scrollbar()
+                    .child(content)
+                    .into_any_element()
+            }
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .text_size(px(12.))
+                .text_color(theme.colors.muted_foreground)
+                .child(self.i18n.t("detail.select"))
+                .into_any_element()
+        };
+
+        panel = panel.child(body);
+        if self.detail.is_some() {
+            panel = panel.child(self.render_resize_handle(ResizeKind::DetailBytes, cx));
+            panel = panel.child(self.render_bytes(cx));
+        }
+        panel.into_any_element()
+    }
+
+    fn render_exact(&self, exact: &ExactDetail, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::global(cx);
+        let mut content = div().flex().flex_col().p_2().text_size(px(11.));
+
+        for index in exact_visible_indices(exact, &self.collapsed_exact) {
+            let item = &exact.items[index];
+            let indent = f32::from(item.depth) * 10.0;
+            let has_children = exact_has_children(exact, index);
+            let collapsed = self.collapsed_exact.contains(&index);
+            let selected = self.selected_exact == Some(index);
+            let arrow = if !has_children {
+                ""
+            } else if collapsed {
+                "▶"
+            } else {
+                "▼"
+            };
+
+            let arrow: AnyElement = if has_children {
+                div()
+                    .w(px(14.))
+                    .flex_shrink_0()
+                    .text_color(theme.colors.muted_foreground)
+                    .child(arrow)
+                    .into_any_element()
+            } else {
+                div().w(px(14.)).flex_shrink_0().into_any_element()
+            };
+
+            let mut row = div()
+                .id(("exact-row", index))
+                .pl(px(indent))
+                .flex()
+                .gap_1()
+                .py(px(1.))
+                .when(selected, |el| el.bg(theme.colors.list_active))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_exact = Some(index);
+                    if has_children && !this.collapsed_exact.remove(&index) {
+                        this.collapsed_exact.insert(index);
+                    }
+                    cx.notify();
+                }))
+                .child(arrow);
+
+            if item.is_proto {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .pt(px(3.))
+                        .pb(px(1.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.colors.accent)
+                        .child(item.label.clone()),
+                );
+            } else {
+                row = row
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .flex_shrink_0()
+                            .text_color(theme.colors.muted_foreground)
+                            .overflow_hidden()
+                            .child(item.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_family(theme.mono_font_family.clone())
+                            .overflow_hidden()
+                            .child(item.value.clone()),
+                    );
+            }
+            content = content.child(row);
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_bytes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::global(cx);
+        let raw = self.detail.as_ref().map(|detail| detail.raw.as_slice());
+        let highlight = self.selected_exact.and_then(|index| {
+            self.exact
+                .as_ref()
+                .and_then(|exact| exact_item_range(exact, index))
+        });
+        let selected_label = self.selected_exact.and_then(|index| {
+            self.exact
+                .as_ref()
+                .and_then(|exact| exact.items.get(index))
+                .map(|item| item.label.clone())
+        });
+
+        let header = div()
+            .h(px(30.))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(theme.colors.list_head)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(match &selected_label {
+                        Some(label) => format!(
+                            "{} · {} {label}",
+                            self.i18n.t("detail.bytes"),
+                            self.i18n.t("detail.selected")
+                        ),
+                        None => self.i18n.t("detail.bytes").to_string(),
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(10.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(match raw {
+                        Some(bytes) if bytes.len() > 16 * 1024 => {
+                            format!("{} bytes · first 16 KB", bytes.len())
+                        }
+                        Some(bytes) => format!("{} bytes", bytes.len()),
+                        None => String::new(),
+                    }),
+            );
+
+        let body = if let Some(bytes) = raw {
+            let visible = &bytes[..bytes.len().min(16 * 1024)];
+            let mut lines = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .p_2()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(9.));
+            for (line_index, chunk) in visible.chunks(8).enumerate() {
+                let offset = format!("{:08X}", line_index * 8);
+                let mut hex_row = div().flex().gap(px(1.));
+                let mut ascii_row = div().flex().gap(px(1.));
+                for (index, byte) in chunk.iter().enumerate() {
+                    let absolute = line_index * 8 + index;
+                    let highlighted = highlight
+                        .map(|(start, size)| absolute >= start && absolute < start + size)
+                        .unwrap_or(false);
+                    hex_row = hex_row.child(
+                        div()
+                            .w(px(18.))
+                            .text_center()
+                            .when(highlighted, |el| {
+                                el.bg(theme.colors.accent)
+                                    .text_color(theme.colors.accent_foreground)
+                            })
+                            .child(format!("{byte:02X}")),
+                    );
+                    ascii_row = ascii_row.child(
+                        div()
+                            .w(px(9.))
+                            .text_center()
+                            .when(highlighted, |el| {
+                                el.bg(theme.colors.accent)
+                                    .text_color(theme.colors.accent_foreground)
+                            })
+                            .child(if byte.is_ascii_graphic() {
+                                (*byte as char).to_string()
+                            } else {
+                                ".".to_string()
+                            }),
+                    );
+                }
+                lines = lines.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(52.))
+                                .text_color(theme.colors.muted_foreground)
+                                .child(offset),
+                        )
+                        .child(hex_row)
+                        .child(div().w(px(4.)))
+                        .child(ascii_row),
+                );
+            }
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scrollbar()
+                .child(lines)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .text_color(theme.colors.muted_foreground)
+                .child(self.i18n.t("detail.bytes_hint"))
+                .into_any_element()
+        };
+        let mut panel = div()
+            .h(px(self.detail_bytes_height))
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.background)
+            .child(header);
+        panel = panel.child(body);
+        panel.into_any_element()
+    }
+
+    fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        div()
+            .h(px(30.))
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_4()
+            .bg(theme.colors.list_head)
+            .border_t_1()
+            .border_color(theme.colors.border)
+            .text_size(px(10.))
+            .text_color(theme.colors.muted_foreground)
+            .child(format!("{} {}", self.total, self.i18n.t("status.frames")))
+            .child(format!(
+                "{} {}",
+                self.i18n.t("status.filtered"),
+                self.filtered
+            ))
+            .child(div().flex_1())
+            .child(if self.importing {
+                format!("{} {}", self.i18n.t("status.importing"), self.import_frames)
+            } else {
+                self.i18n.t("status.ready").to_string()
+            })
+            .child("DuckDB · tshark")
+    }
+
+    fn render_assistant(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::global(cx);
+        let config = self.settings.config();
+        let has_key = self.assistant_has_key
+            || !self.ai_key_input.read(cx).value().trim().is_empty();
+        let requires_key = config.ai.base_url.contains("api.deepseek.com")
+            || config.ai.base_url.contains("api.openai.com");
+        let missing_key = requires_key && !has_key;
+        let capture_name = self
+            .capture
+            .current_path()
+            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| self.i18n.t("assistant.no_capture").to_string());
+        let header = div()
+            .h(px(52.))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .bg(theme.colors.list_head)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(self.i18n.t("assistant.title")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(if missing_key {
+                                theme.colors.danger
+                            } else {
+                                theme.colors.muted_foreground
+                            })
+                            .overflow_hidden()
+                            .child(if missing_key {
+                                format!(
+                                    "{} · {}",
+                                    config.ai.model,
+                                    self.i18n.t("assistant.no_key")
+                                )
+                            } else {
+                                format!(
+                                    "{} · {} · MCP",
+                                    config.ai.template, config.ai.model
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("copy-chat")
+                            .compact()
+                            .outline()
+                            .label(self.i18n.t("assistant.copy_chat"))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.copy_assistant_transcript(cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("new-chat")
+                            .compact()
+                            .outline()
+                            .label(self.i18n.t("assistant.new_chat"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_assistant_chat(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("assistant-settings")
+                            .compact()
+                            .outline()
+                            .label(self.i18n.t("action.settings"))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.screen = Screen::Settings;
+                                this.settings_status = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("close-assistant")
+                            .compact()
+                            .outline()
+                            .label("×")
+                            .on_click(cx.listener(|this, _, _window, cx| this.close_assistant(cx))),
+                    ),
+            );
+
+        let context = div()
+            .h(px(34.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .text_size(px(10.))
+            .child(
+                div()
+                    .text_color(theme.colors.muted_foreground)
+                    .child(self.i18n.t("assistant.context_capture")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(capture_name),
+            )
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(self.i18n.t("assistant.read_only")),
+            );
+
+        let mut list = div().flex().flex_col().gap_2().p_3();
+        for message in &self.assistant_messages {
+            if message.role == "system" {
+                continue;
+            }
+            if message.role == "tool" {
+                let mut text = message.content.clone();
+                if text.len() > 1500 {
+                    text.truncate(1500);
+                    text.push_str("...");
+                }
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_3()
+                        .rounded(px(6.))
+                        .bg(theme.colors.list)
+                        .border_1()
+                        .border_color(theme.colors.border)
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme.colors.muted_foreground)
+                                .child(format!(
+                                    "{} · {}",
+                                    self.i18n.t("assistant.tool"),
+                                    message.name.as_deref().unwrap_or("tool")
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(11.))
+                                .child(text),
+                        ),
+                );
+                continue;
+            }
+
+            let is_user = message.role == "user";
+            let mut block = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(is_user, |el| el.p_3().rounded(px(6.)).bg(theme.colors.list))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(if is_user {
+                            theme.colors.muted_foreground
+                        } else {
+                            theme.colors.accent
+                        })
+                        .child(if is_user {
+                            self.i18n.t("assistant.you")
+                        } else {
+                            self.i18n.t("assistant.assistant")
+                        }),
+                );
+            if !message.content.is_empty() {
+                block = if is_user {
+                    block.child(div().text_size(px(12.)).child(message.content.clone()))
+                } else {
+                    block.child(crate::markdown::render_markdown(&message.content, &theme))
+                };
+            }
+            if let Some(calls) = &message.tool_calls {
+                for call in calls.as_array().into_iter().flatten() {
+                    let name = call
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    block = block.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme.colors.muted_foreground)
+                            .child(format!("{}: {name}", self.i18n.t("assistant.calling"))),
+                    );
+                }
+            }
+            list = list.child(block);
+        }
+        if self.assistant_loading {
+            list = list.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(self.i18n.t("assistant.thinking")),
+            );
+        }
+        if let Some(error) = &self.assistant_error {
+            list = list.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.colors.danger)
+                    .child(format!("{}: {error}", self.i18n.t("assistant.error"))),
+            );
+        }
+        if self.assistant_messages.is_empty() {
+            list = list
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.colors.muted_foreground)
+                        .child(self.i18n.t("assistant.welcome")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pt_2()
+                        .child(
+                            Button::new("ai-suggest-stream")
+                                .compact()
+                                .outline()
+                                .label(self.i18n.t("assistant.suggest_stream"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_assistant_prompt(
+                                        this.i18n.t("assistant.suggest_stream").to_string(),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(
+                            Button::new("ai-suggest-filter")
+                                .compact()
+                                .outline()
+                                .label(self.i18n.t("assistant.suggest_filter"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_assistant_prompt(
+                                        this.i18n.t("assistant.suggest_filter").to_string(),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(
+                            Button::new("ai-suggest-protocols")
+                                .compact()
+                                .outline()
+                                .label(self.i18n.t("assistant.suggest_protocols"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_assistant_prompt(
+                                        this.i18n.t("assistant.suggest_protocols").to_string(),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        ),
+                );
+        }
+
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
+            .child(list);
+        let input = div()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .bg(theme.colors.background)
+            .border_t_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_size(px(9.5))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(self.i18n.t("assistant.packet_context"))
+                    .child(self.i18n.t("assistant.read_only"))
+                    .child(self.i18n.t("assistant.ctrl_enter"))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .max_w(px(130.))
+                            .overflow_hidden()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(config.ai.model.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .capture_key_down(cx.listener(
+                        |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                            let control = event.keystroke.modifiers.control
+                                || event.keystroke.modifiers.platform;
+                            if control && event.keystroke.key.eq_ignore_ascii_case("enter") {
+                                this.send_assistant(window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme.colors.border)
+                            .bg(theme.colors.list)
+                            .child(Textarea::new(&self.assistant_input).h(px(96.)).w_full()),
+                    )
+                    .child(
+                        Button::new("send-assistant")
+                            .primary()
+                            .flex_shrink_0()
+                            .label(self.i18n.t("assistant.send"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.send_assistant(window, cx)
+                            })),
+                    ),
+            );
+
+        div()
+            .w(px(self.assistant_width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.background)
+            .text_color(theme.colors.foreground)
+            .child(header)
+            .child(context)
+            .child(body)
+            .child(input)
+            .into_any_element()
+    }
+
+    fn render_follow(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::global(cx);
+        let stream_id = self.follow_stream_id.unwrap_or_default();
+        let title = match self.follow_protocol {
+            StreamProtocol::Tcp => self.i18n.t("action.follow_tcp"),
+            StreamProtocol::Udp => self.i18n.t("action.follow_udp"),
+        };
+        let mut header = div()
+            .h(px(52.))
+            .px_5()
+            .flex()
+            .items_center()
+            .gap_4()
+            .bg(theme.colors.list_head)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{title} {stream_id}")),
+            );
+        if let Some(follow) = &self.follow {
+            header = header.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(format!(
+                        "{}: {}    {}: {}",
+                        self.i18n.t("follow.client"),
+                        follow.client,
+                        self.i18n.t("follow.server"),
+                        follow.server
+                    )),
+            );
+        }
+        header = header.child(div().flex_1()).child(
+            Button::new("close-follow")
+                .outline()
+                .label(self.i18n.t("action.close"))
+                .on_click(cx.listener(|this, _, _window, cx| this.close_follow(cx))),
+        );
+
+        let body = if self.follow_loading {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.colors.muted_foreground)
+                .child(self.i18n.t("follow.loading"))
+                .into_any_element()
+        } else if let Some(error) = &self.follow_error {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.colors.danger)
+                .child(format!("{}: {error}", self.i18n.t("follow.error")))
+                .into_any_element()
+        } else if self
+            .follow
+            .as_ref()
+            .map(|follow| follow.chunks.is_empty())
+            .unwrap_or(true)
+        {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.colors.muted_foreground)
+                .child(self.i18n.t("follow.empty"))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scrollbar()
+                .p_4()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(12.))
+                .text_color(theme.colors.foreground)
+                .child(self.follow_text.clone())
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.background)
+            .text_color(theme.colors.foreground)
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = Theme::global(cx).colors.clone();
+        let row = |label: String, control: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .py_2()
+                .child(
+                    div()
+                        .w(px(150.))
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(colors.muted_foreground)
+                        .child(label),
+                )
+                .child(div().flex_1().child(control))
+        };
+
+        let mut page = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(colors.background)
+            .text_color(colors.foreground)
+            .child(self.render_topbar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .relative()
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .p_6()
+                    .child(
+                        div()
+                            .id("settings-backdrop")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.screen = Screen::Main;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("settings-card")
+                            .w(px(760.))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p_6()
+                            .rounded(px(12.))
+                            .bg(colors.list)
+                            .border_1()
+                            .border_color(colors.border)
+                            .on_click(cx.listener(|_, _, _window, cx| {
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(18.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(self.i18n.t("settings.title")),
+                                    )
+                                    .child(
+                                        Button::new("settings-close")
+                                            .outline()
+                                            .label(self.i18n.t("action.close"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.screen = Screen::Main;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(row(
+                                self.i18n.t("settings.language").to_string(),
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(Button::new("zh").outline().label("简体中文").on_click(
+                                        cx.listener(|this, _, w, cx| {
+                                            this.i18n.set_language(Language::ZhCn);
+                                            let _ = this.settings.set_language("zh-CN");
+                                            this.refresh_placeholders(w, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(Button::new("en").outline().label("English").on_click(
+                                        cx.listener(|this, _, w, cx| {
+                                            this.i18n.set_language(Language::EnUs);
+                                            let _ = this.settings.set_language("en-US");
+                                            this.refresh_placeholders(w, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .into_any_element(),
+                            ))
+                            .child(row(
+                                self.i18n.t("settings.theme").to_string(),
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("dark")
+                                            .outline()
+                                            .label(self.i18n.t("settings.dark"))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.set_theme(ThemeMode::Dark, w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("light")
+                                            .outline()
+                                            .label(self.i18n.t("settings.light"))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.set_theme(ThemeMode::Light, w, cx)
+                                            })),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .child(row(
+                                self.i18n.t("settings.tshark").to_string(),
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.tshark_input).w_full()),
+                                    )
+                                    .child(
+                                        Button::new("locate-tshark")
+                                            .outline()
+                                            .label(self.i18n.t("action.locate"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(path) = rfd::FileDialog::new()
+                                                    .add_filter("tshark", &["exe"])
+                                                    .pick_file()
+                                                {
+                                                    this.tshark_input.update(cx, |state, cx| {
+                                                        state.set_value(
+                                                            path.display().to_string(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted_foreground)
+                                    .child(self.i18n.t("settings.tshark_hint")),
+                            )
+                            .child(div().h(px(1.)).bg(colors.border).my_2())
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.i18n.t("settings.ai")),
+                            )
+                            .child(row(
+                                self.i18n.t("settings.provider").to_string(),
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("tpl-deepseek")
+                                            .outline()
+                                            .label(self.i18n.t("ai.deepseek"))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.choose_template("deepseek", w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("tpl-openai")
+                                            .outline()
+                                            .label(self.i18n.t("ai.openai"))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.choose_template("openai", w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("tpl-ollama")
+                                            .outline()
+                                            .label(self.i18n.t("ai.ollama"))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.choose_template("ollama", w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("tpl-custom")
+                                            .outline()
+                                            .label(self.i18n.t("ai.custom"))
+                                            .on_click(cx.listener(|this, _, _w, cx| {
+                                                this.ai_template = "custom".into();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .child(row(
+                                self.i18n.t("settings.base_url").to_string(),
+                                Input::new(&self.ai_base_input).w_full().into_any_element(),
+                            ))
+                            .child(row(
+                                self.i18n.t("settings.model").to_string(),
+                                Input::new(&self.ai_model_input).w_full().into_any_element(),
+                            ))
+                            .child(row(
+                                self.i18n.t("settings.api_key").to_string(),
+                                Input::new(&self.ai_key_input).w_full().into_any_element(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted_foreground)
+                                    .child(self.i18n.t("settings.api_key_hint")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted_foreground)
+                                    .child(self.i18n.t("settings.ai_note")),
+                            )
+                            .child(div().h(px(1.)).bg(colors.border))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.i18n.t("settings.mcp")),
+                            )
+                            .child({
+                                let status = self.mcp_status.as_ref().map(|status| {
+                                    let status = status.lock();
+                                    (
+                                        status.running,
+                                        status.port,
+                                        status.token.clone(),
+                                        status.token_file.display().to_string(),
+                                        status.error.clone(),
+                                    )
+                                });
+                                match status {
+                                    Some((running, port, token, token_file, error)) => div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(if running {
+                                                    colors.success
+                                                } else {
+                                                    colors.danger
+                                                })
+                                                .child(if running {
+                                                    format!(
+                                                        "127.0.0.1:{port} · {}",
+                                                        self.i18n.t("settings.mcp_running")
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{}: {}",
+                                                        self.i18n.t("settings.mcp_unavailable"),
+                                                        error.unwrap_or_default()
+                                                    )
+                                                }),
+                                        )
+                                        .child({
+                                            let masked = if token.len() > 16 {
+                                                format!(
+                                                    "{}…{}",
+                                                    &token[..8],
+                                                    &token[token.len() - 8..]
+                                                )
+                                            } else {
+                                                token.clone()
+                                            };
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(colors.muted_foreground)
+                                                .child(format!("Bearer {masked}\n{token_file}"))
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(colors.muted_foreground)
+                                                .child(self.i18n.t("settings.mcp_hint")),
+                                        )
+                                        .into_any_element(),
+                                    None => div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.danger)
+                                        .child(self.i18n.t("settings.mcp_unavailable"))
+                                        .into_any_element(),
+                                }
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        Button::new("save-settings")
+                                            .primary()
+                                            .label(self.i18n.t("action.save"))
+                                            .on_click(cx.listener(|this, _, _w, cx| {
+                                                this.save_settings(cx)
+                                            })),
+                                    )
+                                    .when_some(self.settings_status.clone(), |el, status| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(colors.success)
+                                                .child(status),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(44.))
+                    .px_6()
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
+                        Button::new("back")
+                            .outline()
+                            .label(self.i18n.t("action.back"))
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.screen = Screen::Main;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        page = page.child(div());
+        page.into_any_element()
+    }
+}
+
+impl Render for WorkbenchView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.screen {
+            Screen::Main => self.render_main(cx),
+            Screen::Settings => self.render_settings(cx),
+            Screen::Follow => self.render_follow(cx),
+        }
+    }
+}
+
+fn sanitize_stream_bytes(data: &[u8]) -> String {
+    let decoded = String::from_utf8_lossy(data)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    decoded
+        .chars()
+        .map(|character| {
+            if character == '\n' || character == '\t' {
+                character
+            } else if character.is_control() {
+                '.'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn normalize_api_key(key: &str) -> String {
+    let key = key.trim().trim_matches('"').trim();
+    let key = key
+        .strip_prefix("Bearer ")
+        .or_else(|| key.strip_prefix("bearer "))
+        .unwrap_or(key);
+    key.trim().to_string()
+}
+
+fn exact_has_children(exact: &ExactDetail, index: usize) -> bool {
+    let depth = exact.items[index].depth;
+    exact
+        .items
+        .get(index + 1)
+        .map(|next| next.depth > depth)
+        .unwrap_or(false)
+}
+
+fn exact_visible_indices(
+    exact: &ExactDetail,
+    collapsed: &std::collections::HashSet<usize>,
+) -> Vec<usize> {
+    let mut visible = Vec::new();
+    let mut hidden_below: Option<u16> = None;
+    for (index, item) in exact.items.iter().enumerate() {
+        if let Some(depth) = hidden_below {
+            if item.depth > depth {
+                continue;
+            }
+            hidden_below = None;
+        }
+        visible.push(index);
+        if collapsed.contains(&index) {
+            hidden_below = Some(item.depth);
+        }
+    }
+    visible
+}
+
+fn exact_item_range(exact: &ExactDetail, index: usize) -> Option<(usize, usize)> {
+    let item = exact.items.get(index)?;
+    let pos = item.pos as usize;
+    let size = item.size as usize;
+    if size > 0 {
+        return Some((pos, size));
+    }
+    if !item.is_proto {
+        return None;
+    }
+
+    let mut start = usize::MAX;
+    let mut end = 0;
+    for child in exact.items.iter().skip(index + 1) {
+        if child.depth <= item.depth {
+            break;
+        }
+        if child.size > 0 {
+            let child_pos = child.pos as usize;
+            start = start.min(child_pos);
+            end = end.max(child_pos + child.size as usize);
+        }
+    }
+    (end > start).then_some((start, end - start))
+}
+
+fn follow_text(i18n: &I18n, stream: &FollowStream) -> String {
+    if !stream.directions.is_empty() {
+        let mut out = String::new();
+        for direction in &stream.directions {
+            let heading = if direction.from_client {
+                i18n.t("follow.to_server")
+            } else {
+                i18n.t("follow.to_client")
+            };
+            let frames = direction
+                .frames
+                .iter()
+                .take(12)
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!(
+                "=== {heading} · {} · {} {} · {} {} · {} {} ===\n",
+                i18n.t("follow.reassembled"),
+                direction.data.len(),
+                i18n.t("follow.bytes"),
+                direction.segments,
+                i18n.t("follow.segments"),
+                i18n.t("follow.frames"),
+                frames
+            ));
+            let mut cursor = 0;
+            for &(gap_start, gap_len) in &direction.gaps {
+                if gap_start > cursor {
+                    out.push_str(&sanitize_stream_bytes(
+                        &direction.data[cursor..gap_start.min(direction.data.len())],
+                    ));
+                }
+                out.push_str(&format!(
+                    "\n[{} {} {}]\n",
+                    i18n.t("follow.gap"),
+                    gap_len,
+                    i18n.t("follow.bytes")
+                ));
+                cursor = gap_start.saturating_add(gap_len);
+            }
+            if cursor < direction.data.len() {
+                out.push_str(&sanitize_stream_bytes(&direction.data[cursor..]));
+            }
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        return out;
+    }
+
+    if stream.chunks.is_empty() {
+        return i18n.t("follow.empty").to_string();
+    }
+    let mut out = String::new();
+    for chunk in &stream.chunks {
+        let direction = if chunk.from_client {
+            i18n.t("follow.to_server")
+        } else {
+            i18n.t("follow.to_client")
+        };
+        out.push_str(&format!(
+            "=== {direction} · {} {} · {} {} ===\n",
+            i18n.t("follow.frame"),
+            chunk.frame_no,
+            chunk.data.len(),
+            i18n.t("follow.bytes")
+        ));
+        let text = sanitize_stream_bytes(&chunk.data);
+        out.push_str(&text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+        if out.len() > 2 * 1024 * 1024 {
+            out.push_str("... [stream truncated at 2 MB]\n");
+            break;
+        }
+    }
+    out
+}
+
+fn header_cell(label: &str, width: f32, right: bool) -> AnyElement {
+    let mut cell = div()
+        .flex_shrink_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .px_1()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(px(10.))
+        .child(label.to_string());
+    if width > 0.0 {
+        cell = cell.w(px(width));
+    } else {
+        cell = cell.flex_1();
+    }
+    if right {
+        cell = cell.justify_end();
+    }
+    cell.into_any_element()
+}
+
+fn render_packet_row(
+    row: &FrameRow,
+    index: usize,
+    selected: bool,
+    theme: &Theme,
+    view: WeakEntity<WorkbenchView>,
+) -> AnyElement {
+    let time = format_time(row.ts_epoch_ns);
+    let source = format_endpoint(&row.src, row.src_port);
+    let destination = format_endpoint(&row.dst, row.dst_port);
+    let protocol = row.top_protocol.to_ascii_uppercase();
+    let protocol_color = protocol_color(&row.top_protocol, theme);
+    let hover_bg = theme.colors.list_hover;
+
+    let mut element = div()
+        .id(("packet", index))
+        .flex()
+        .items_center()
+        .h(px(24.))
+        .w_full()
+        .px_2()
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .border_b_1()
+        .border_color(theme.colors.border)
+        .bg(if selected {
+            theme.colors.selection
+        } else if index % 2 == 0 {
+            theme.colors.list
+        } else {
+            theme.colors.list_even
+        })
+        .hover(move |style| style.bg(hover_bg))
+        .on_click(move |_, _window, cx| {
+            view.update(cx, |this, cx| this.select(index, cx)).ok();
+        });
+
+    element = element
+        .child(cell(format!("{}", row.frame_no), 64., true, theme, false))
+        .child(cell(time, 150., false, theme, true))
+        .child(cell(source, 170., false, theme, false))
+        .child(cell(destination, 170., false, theme, false))
+        .child(cell(protocol, 88., false, theme, true).text_color(protocol_color))
+        .child(cell(format!("{}", row.frame_len), 64., true, theme, false))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .line_height(px(14.))
+                .text_size(px(11.))
+                .child(row.info.clone()),
+        );
+
+    element.into_any_element()
+}
+
+fn cell(text: String, width: f32, right: bool, theme: &Theme, mono: bool) -> Div {
+    let mut cell = div()
+        .w(px(width))
+        .flex_shrink_0()
+        .px_1()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .line_height(px(14.))
+        .text_size(px(11.))
+        .text_color(theme.colors.foreground);
+    if mono {
+        cell = cell.font_family(theme.mono_font_family.clone());
+    }
+    if right {
+        cell = cell.text_align(TextAlign::Right);
+    }
+    cell.child(text)
+}
+
+fn format_endpoint(host: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) if host.contains(':') => format!("[{host}]:{port}"),
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+fn format_time(ts_epoch_ns: i64) -> String {
+    if ts_epoch_ns <= 0 {
+        return "--".into();
+    }
+    let secs = ts_epoch_ns.div_euclid(1_000_000_000);
+    let nanos = ts_epoch_ns.rem_euclid(1_000_000_000) as u32;
+    let Some(utc) = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos) else {
+        return "--".into();
+    };
+    utc.with_timezone(&chrono::Local)
+        .format("%H:%M:%S%.6f")
+        .to_string()
+}
+
+fn protocol_color(protocol: &str, _theme: &Theme) -> Rgba {
+    match protocol.to_ascii_lowercase().as_str() {
+        "tcp" => rgb(0x58A6FF),
+        "udp" => rgb(0x3FB950),
+        "http" => rgb(0xD29922),
+        "dns" => rgb(0xBC8CFF),
+        "tls" | "ssl" => rgb(0xF778BA),
+        "arp" => rgb(0xFFA657),
+        "icmp" | "icmpv6" => rgb(0xA5D6FF),
+        _ => rgb(0x9EACBA),
+    }
+}
+
+fn apply_shark_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
+    Theme::change(mode, Some(window), cx);
+    let dark = matches!(mode, ThemeMode::Dark);
+    Theme::update(cx, |theme| {
+        if dark {
+            theme.colors.background = rgb(0x0F141B).into();
+            theme.colors.foreground = rgb(0xF2F6FA).into();
+            theme.colors.border = rgb(0x263241).into();
+            theme.colors.muted_foreground = rgb(0x9EACBA).into();
+            theme.colors.accent = rgb(0xFFA726).into();
+            theme.colors.accent_foreground = rgb(0x0F141B).into();
+            theme.colors.selection = rgba(0xFFA72633).into();
+            theme.colors.list = rgb(0x151C24).into();
+            theme.colors.list_even = rgb(0x10171E).into();
+            theme.colors.list_head = rgb(0x1B242E).into();
+            theme.colors.list_hover = rgb(0x202C38).into();
+            theme.colors.list_active = rgb(0x243241).into();
+            theme.colors.sidebar = rgb(0x151C24).into();
+            theme.colors.primary = rgb(0xFFA726).into();
+            theme.colors.primary_foreground = rgb(0x0F141B).into();
+            theme.colors.primary_hover = rgb(0xFFB74D).into();
+            theme.colors.primary_active = rgb(0xE8890C).into();
+            theme.colors.button_primary = rgb(0xFFA726).into();
+            theme.colors.button_primary_foreground = rgb(0x0F141B).into();
+            theme.colors.button_primary_hover = rgb(0xFFB74D).into();
+            theme.colors.button_primary_active = rgb(0xE8890C).into();
+        } else {
+            theme.colors.background = rgb(0xF7F9FC).into();
+            theme.colors.foreground = rgb(0x0F141B).into();
+            theme.colors.border = rgb(0xDDE3EA).into();
+            theme.colors.muted_foreground = rgb(0x5B6B7C).into();
+            theme.colors.accent = rgb(0xE8890C).into();
+            theme.colors.accent_foreground = rgb(0xFFFFFF).into();
+            theme.colors.selection = rgba(0xFFA72633).into();
+            theme.colors.list = rgb(0xFFFFFF).into();
+            theme.colors.list_even = rgb(0xF2F5F9).into();
+            theme.colors.list_head = rgb(0xE9EEF5).into();
+            theme.colors.list_hover = rgb(0xEAF0F7).into();
+            theme.colors.list_active = rgb(0xFFF1DC).into();
+            theme.colors.sidebar = rgb(0xFFFFFF).into();
+            theme.colors.primary = rgb(0xE8890C).into();
+            theme.colors.primary_foreground = rgb(0xFFFFFF).into();
+            theme.colors.primary_hover = rgb(0xF59A1A).into();
+            theme.colors.primary_active = rgb(0xC97600).into();
+            theme.colors.button_primary = rgb(0xE8890C).into();
+            theme.colors.button_primary_foreground = rgb(0xFFFFFF).into();
+            theme.colors.button_primary_hover = rgb(0xF59A1A).into();
+            theme.colors.button_primary_active = rgb(0xC97600).into();
+        }
+        theme.font_size = px(13.);
+        theme.mono_font_size = px(12.);
+    });
+}
+
+pub struct WorkbenchPlugin;
+
+impl Plugin for WorkbenchPlugin {
+    fn meta(&self) -> PluginMeta {
+        PluginMeta::new("workbench", "Workbench").description("Main window, packet list, detail")
+    }
+
+    fn inject(&self) -> &'static [sharkql_kernel::ServiceKey] {
+        &[
+            sharkql_api::services::SETTINGS,
+            "settings.store",
+            "i18n",
+            sharkql_api::services::CAPTURES,
+        ]
+    }
+
+    fn apply(&self, _ctx: KernelContext, _config: serde_json::Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+}

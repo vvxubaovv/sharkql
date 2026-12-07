@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="SharkQL">
+  <title>SharkQL</title>
+  <defs>
+    <clipPath id="tile"><rect width="512" height="512" rx="112"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="#0F141B"/>
+    <rect x="80" y="80" width="352" height="352" rx="112" fill="#F2F6FA"/>
+    <rect x="148" y="148" width="216" height="216" rx="76" fill="#0F141B"/>
+    <rect x="188.0" y="236.0" width="96.0" height="34.0" rx="17" fill="#9EACBA"/>
+    <rect x="296.0" y="222.0" width="26.0" height="62.0" rx="8" fill="#FFA726"/>
+    <line x1="328.2" y1="330.8" x2="403.3" y2="408.5"
+          stroke="#FFA726" stroke-width="58.0" stroke-linecap="round"/>
+  </g>
+  <rect x="0.5" y="0.5" width="511" height="511" rx="111.5" fill="none"
+        stroke="#ffffff" stroke-opacity="0.10"/>
+</svg>

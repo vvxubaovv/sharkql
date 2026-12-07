@@ -1,0 +1,20 @@
+[package]
+name = "sharkql-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
+duckdb.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+quick-xml.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+wait-timeout.workspace = true
+sharkql-api = { path = "../api" }
+sharkql-kernel = { path = "../kernel" }

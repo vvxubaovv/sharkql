@@ -29,10 +29,14 @@ fn main() -> anyhow::Result<()> {
     store.open(&db)?;
 
     let (tx, _rx) = async_channel::unbounded();
-    let frames = dissector.import_file(&path, &tx, |batch| store.insert_batch(&batch))?;
+    let batch_store = store.clone();
+    let import_started = std::time::Instant::now();
+    let frames =
+        dissector.import_file(&path, &tx, move |batch| batch_store.insert_batch(&batch))?;
     store.finish_import()?;
     println!(
-        "imported {frames} frames, store count {}",
+        "imported {frames} frames in {} ms, store count {}",
+        import_started.elapsed().as_millis(),
         store.frame_count()?
     );
 

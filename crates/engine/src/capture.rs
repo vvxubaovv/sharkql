@@ -1,5 +1,6 @@
 //! tshark discovery, EK import, and the capture facade.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -170,7 +171,7 @@ impl Dissector {
         &self,
         path: &Path,
         events: &Sender<ImportEvent>,
-        mut on_batch: impl FnMut(Vec<FrameRow>) -> Result<()>,
+        on_batch: impl FnMut(Vec<FrameRow>) -> Result<()> + Send + 'static,
     ) -> Result<u64> {
         let tshark = self.path.as_deref().ok_or_else(|| {
             anyhow!(self
@@ -179,8 +180,14 @@ impl Dissector {
                 .unwrap_or_else(|| "tshark missing".into()))
         })?;
 
+        let total_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         let _ = events.try_send(ImportEvent::Started {
             path: path.display().to_string(),
+        });
+        let _ = events.try_send(ImportEvent::Progress {
+            frames: 0,
+            bytes: 0,
+            total_bytes,
         });
 
         let mut command = Command::new(tshark);
@@ -224,40 +231,130 @@ impl Dissector {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("tshark stdout is unavailable"))?;
-        let reader = BufReader::new(stdout);
 
-        let mut batch = Vec::with_capacity(1024);
-        let mut total = 0u64;
-        let mut batch_frames = 0u64;
+        // Keep tshark as the single dissector, but fan out EK JSON parsing to
+        // worker threads. The collector puts rows back in capture order before
+        // touching DuckDB's single writer connection.
+        let worker_count = std::env::var("SHARKQL_IMPORT_WORKERS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|count| count.get().min(4))
+                    .unwrap_or(2)
+            })
+            .clamp(1, 6);
+        log::info!("importing {} with {worker_count} parser workers", path.display());
+        let (work_tx, work_rx) = async_channel::bounded::<(u64, String)>(worker_count * 16);
+        let (result_tx, result_rx) =
+            async_channel::bounded::<(u64, Option<FrameRow>)>(worker_count * 16);
 
-        for line in reader.lines() {
-            let line = line?;
-            let line = line.trim();
-            if line.is_empty() || !line.contains("\"layers\"") {
-                continue;
-            }
-            let value: serde_json::Value = match serde_json::from_str(line) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            let Some(layers) = value.get("layers") else {
-                continue;
-            };
-            if let Some(row) = crate::ek::parse_layers(layers, total as i64 + 1) {
-                total += 1;
-                batch_frames += 1;
-                batch.push(row);
-                if batch.len() >= 1024 {
-                    on_batch(std::mem::take(&mut batch))?;
-                    let _ = events.try_send(ImportEvent::Progress { frames: total });
-                    batch_frames = 0;
+        let reader_thread = std::thread::spawn(move || -> Result<()> {
+            let reader = BufReader::new(stdout);
+            let mut sequence = 0u64;
+            for line in reader.lines() {
+                let line = line?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.contains("\"layers\"") {
+                    continue;
+                }
+                sequence += 1;
+                if work_tx
+                    .send_blocking((sequence, trimmed.to_string()))
+                    .is_err()
+                {
+                    return Ok(());
                 }
             }
-        }
+            Ok(())
+        });
 
-        if !batch.is_empty() {
-            on_batch(batch)?;
+        let mut worker_threads = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let work_rx = work_rx.clone();
+            let result_tx = result_tx.clone();
+            worker_threads.push(std::thread::spawn(move || {
+                while let Ok((sequence, line)) = work_rx.recv_blocking() {
+                    let row = serde_json::from_str::<serde_json::Value>(&line)
+                        .ok()
+                        .and_then(|value| value.get("layers").cloned())
+                        .and_then(|layers| crate::ek::parse_layers(&layers, sequence as i64));
+                    if result_tx.send_blocking((sequence, row)).is_err() {
+                        break;
+                    }
+                }
+            }));
         }
+        drop(work_rx);
+        drop(result_tx);
+
+        let events_for_collector = events.clone();
+        let collector_thread = std::thread::spawn(move || -> Result<u64> {
+            let mut pending: BTreeMap<u64, Option<FrameRow>> = BTreeMap::new();
+            let mut next_sequence = 1u64;
+            let mut total = 0u64;
+            let mut processed_bytes = 0u64;
+            let mut last_reported = 0u64;
+            let mut batch = Vec::with_capacity(4096);
+            let mut on_batch = on_batch;
+
+            let mut flush_batch = |batch: &mut Vec<FrameRow>| -> Result<()> {
+                if !batch.is_empty() {
+                    on_batch(std::mem::take(batch))?;
+                }
+                Ok(())
+            };
+
+            while let Ok((sequence, row)) = result_rx.recv_blocking() {
+                pending.insert(sequence, row);
+                while let Some(row) = pending.remove(&next_sequence) {
+                    next_sequence += 1;
+                    if let Some(row) = row {
+                        total += 1;
+                        processed_bytes += row.cap_len.max(0) as u64;
+                        batch.push(row);
+                        if batch.len() >= 4096 {
+                            flush_batch(&mut batch)?;
+                        }
+                        if total - last_reported >= 256 {
+                            last_reported = total;
+                            let _ = events_for_collector.try_send(ImportEvent::Progress {
+                                frames: total,
+                                bytes: processed_bytes.min(total_bytes),
+                                total_bytes,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Defensive: never silently drop rows if a worker ended early.
+            for (_, row) in pending {
+                if let Some(row) = row {
+                    total += 1;
+                    processed_bytes += row.cap_len.max(0) as u64;
+                    batch.push(row);
+                }
+            }
+            flush_batch(&mut batch)?;
+            let _ = events_for_collector.try_send(ImportEvent::Progress {
+                frames: total,
+                bytes: processed_bytes.min(total_bytes),
+                total_bytes,
+            });
+            Ok(total)
+        });
+
+        let reader_result = reader_thread
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("EK reader thread panicked")));
+        for worker in worker_threads {
+            let _ = worker.join();
+        }
+        let total = collector_thread
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("EK collector thread panicked")))?;
+        reader_result?;
 
         let status = child.wait()?;
         let stderr_text = stderr_thread.join().unwrap_or_default();
@@ -284,7 +381,6 @@ impl Dissector {
             ));
         }
 
-        let _ = batch_frames;
         let _ = events.try_send(ImportEvent::Finished {
             frames: total,
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -428,7 +524,14 @@ impl sharkql_api::CaptureApi for CaptureManager {
                     let _ = events.try_send(ImportEvent::Started {
                         path: path.display().to_string(),
                     });
-                    let _ = events.try_send(ImportEvent::Progress { frames });
+                    let total_bytes = std::fs::metadata(&path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0);
+                    let _ = events.try_send(ImportEvent::Progress {
+                        frames,
+                        bytes: total_bytes,
+                        total_bytes,
+                    });
                     let _ = events.try_send(ImportEvent::Finished {
                         frames,
                         elapsed_ms: 0,
@@ -454,9 +557,12 @@ impl sharkql_api::CaptureApi for CaptureManager {
         std::thread::Builder::new()
             .name("sharkql-import".into())
             .spawn(move || {
-                let result = dissector.import_file(&path_for_thread, &events_for_thread, |batch| {
-                    store.insert_batch(&batch)
-                });
+                let batch_store = store.clone();
+                let result = dissector.import_file(
+                    &path_for_thread,
+                    &events_for_thread,
+                    move |batch| batch_store.insert_batch(&batch),
+                );
                 let finished = result.is_ok() && store.finish_import().is_ok();
                 if !finished {
                     store.close();

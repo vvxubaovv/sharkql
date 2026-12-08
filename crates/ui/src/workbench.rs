@@ -93,6 +93,8 @@ pub struct WorkbenchView {
     screen: Screen,
     importing: bool,
     import_frames: u64,
+    import_bytes: u64,
+    import_total_bytes: u64,
     ai_template: String,
     theme_mode: ThemeMode,
     settings_status: Option<String>,
@@ -191,6 +193,8 @@ impl WorkbenchView {
             screen: Screen::Main,
             importing: false,
             import_frames: 0,
+            import_bytes: 0,
+            import_total_bytes: 0,
             ai_template: config.ai.template,
             theme_mode,
             settings_status: None,
@@ -223,6 +227,8 @@ impl WorkbenchView {
         self.screen = Screen::Main;
         self.importing = true;
         self.import_frames = 0;
+        self.import_bytes = 0;
+        self.import_total_bytes = 0;
         self.rows = Rc::new(Vec::new());
         self.detail = None;
         self.exact = None;
@@ -263,9 +269,17 @@ impl WorkbenchView {
             ImportEvent::Started { .. } => {
                 self.importing = true;
                 self.import_frames = 0;
+                self.import_bytes = 0;
+                self.import_total_bytes = 0;
             }
-            ImportEvent::Progress { frames } => {
+            ImportEvent::Progress {
+                frames,
+                bytes,
+                total_bytes,
+            } => {
                 self.import_frames = frames;
+                self.import_bytes = bytes;
+                self.import_total_bytes = total_bytes;
             }
             ImportEvent::Finished { frames, .. } => {
                 self.importing = false;
@@ -854,11 +868,11 @@ impl WorkbenchView {
                     )
                     .child(div().flex_1())
                     .when(self.importing, |el| {
-                        el.child(div().text_color(theme.colors.accent).child(format!(
-                            "{} {} …",
-                            self.i18n.t("status.importing"),
-                            self.import_frames
-                        )))
+                        el.child(
+                            div()
+                                .text_color(theme.colors.accent)
+                                .child(self.import_label()),
+                        )
                     })
                     .when(!self.importing && self.total > 0, |el| {
                         el.child(
@@ -868,7 +882,7 @@ impl WorkbenchView {
                                     "{} {} / {} · {} ms",
                                     self.i18n.t("status.filtered"),
                                     self.filtered,
-                                    self.total,
+                                    "{} {} / {} · {} ms",
                                     self.query_ms
                                 )),
                         )
@@ -1461,6 +1475,36 @@ impl WorkbenchView {
         panel.into_any_element()
     }
 
+    fn import_percent(&self) -> u64 {
+        if self.import_total_bytes == 0 {
+            return 0;
+        }
+        self.import_bytes
+            .saturating_mul(100)
+            .checked_div(self.import_total_bytes)
+            .unwrap_or(0)
+            .min(99)
+    }
+
+    fn import_label(&self) -> String {
+        if self.import_total_bytes > 0 {
+            format!(
+                "{} {} {} · {}%",
+                self.i18n.t("status.importing"),
+                self.import_frames,
+                self.i18n.t("status.frames"),
+                self.import_percent()
+            )
+        } else {
+            format!(
+                "{} {} {}",
+                self.i18n.t("status.importing"),
+                self.import_frames,
+                self.i18n.t("status.frames")
+            )
+        }
+    }
+
     fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
         div()
@@ -1481,10 +1525,30 @@ impl WorkbenchView {
                 self.filtered
             ))
             .child(div().flex_1())
-            .child(if self.importing {
-                format!("{} {}", self.i18n.t("status.importing"), self.import_frames)
-            } else {
-                self.i18n.t("status.ready").to_string()
+            .when(self.importing, |el| {
+                let percent = self.import_percent();
+                el.child(
+                    div()
+                        .w(px(100.))
+                        .h(px(4.))
+                        .rounded(px(2.))
+                        .overflow_hidden()
+                        .bg(theme.colors.border)
+                        .child(
+                            div()
+                                .w(px(percent as f32))
+                                .h_full()
+                                .bg(theme.colors.accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_color(theme.colors.accent)
+                        .child(self.import_label()),
+                )
+            })
+            .when(!self.importing, |el| {
+                el.child(self.i18n.t("status.ready").to_string())
             })
             .child("DuckDB · tshark")
     }

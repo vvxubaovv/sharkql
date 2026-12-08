@@ -174,7 +174,11 @@ pub struct CaptureStats {
 #[derive(Clone, Debug)]
 pub enum ImportEvent {
     Started { path: String },
-    Progress { frames: u64 },
+    Progress {
+        frames: u64,
+        bytes: u64,
+        total_bytes: u64,
+    },
     Finished { frames: u64, elapsed_ms: u64 },
     Failed { message: String },
 }

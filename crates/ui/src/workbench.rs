@@ -360,6 +360,7 @@ impl WorkbenchView {
                         this.exact_loading = false;
                         match result {
                             Ok(exact) => {
+                                this.collapsed_exact = default_collapsed_protocols(&exact);
                                 this.exact = Some(exact);
                                 this.exact_error = None;
                             }
@@ -2336,6 +2337,16 @@ fn normalize_api_key(key: &str) -> String {
         .or_else(|| key.strip_prefix("bearer "))
         .unwrap_or(key);
     key.trim().to_string()
+}
+
+fn default_collapsed_protocols(exact: &ExactDetail) -> std::collections::HashSet<usize> {
+    exact
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| item.is_proto && exact_has_children(exact, *index))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn exact_has_children(exact: &ExactDetail, index: usize) -> bool {

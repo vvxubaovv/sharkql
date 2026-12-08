@@ -35,10 +35,7 @@ fn main() {
 
         let ui_ctx = kernel.context();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(120.), px(80.)),
-                size: size(px(1360.), px(860.)),
-            })),
+            window_bounds: Some(initial_window_bounds(cx)),
             titlebar: Some(TitlebarOptions {
                 title: Some("SharkQL".into()),
                 ..TitlebarOptions::default()
@@ -54,6 +51,39 @@ fn main() {
         // alive for the lifetime of the process.
         std::mem::forget(kernel);
     });
+}
+
+/// Use 75% of the primary screen's width, keep the original 1360x860 aspect
+/// ratio, and center the window on that screen.
+fn initial_window_bounds(cx: &App) -> WindowBounds {
+    const WIDTH_RATIO: f32 = 0.75;
+    const ASPECT_RATIO: f32 = 1360.0 / 860.0;
+    const FALLBACK_WIDTH: f32 = 1360.0;
+    const FALLBACK_HEIGHT: f32 = 860.0;
+
+    let (screen_x, screen_y, screen_width, screen_height) = cx
+        .primary_display()
+        .map(|display| {
+            let bounds = display.bounds();
+            (
+                bounds.origin.x.as_f32(),
+                bounds.origin.y.as_f32(),
+                bounds.size.width.as_f32(),
+                bounds.size.height.as_f32(),
+            )
+        })
+        .filter(|(_, _, width, height)| *width > 0.0 && *height > 0.0)
+        .unwrap_or((0.0, 0.0, FALLBACK_WIDTH, FALLBACK_HEIGHT));
+
+    let width = (screen_width * WIDTH_RATIO).max(640.0);
+    let height = width / ASPECT_RATIO;
+    let origin_x = screen_x + (screen_width - width) / 2.0;
+    let origin_y = screen_y + (screen_height - height) / 2.0;
+
+    WindowBounds::Windowed(Bounds {
+        origin: point(px(origin_x), px(origin_y)),
+        size: size(px(width), px(height)),
+    })
 }
 
 fn log_dir() -> PathBuf {

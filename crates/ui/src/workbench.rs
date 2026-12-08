@@ -1150,6 +1150,19 @@ impl WorkbenchView {
         let body = if let Some(detail) = &self.detail {
             if let Some(exact) = &self.exact {
                 self.render_exact(exact, cx)
+            } else if self.exact_loading {
+                // Do not flash the expanded EK fallback while PDML loads; the
+                // PDML tree arrives collapsed by default.
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .text_size(px(12.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(self.i18n.t("detail.exact_loading"))
+                    .into_any_element()
             } else {
                 let mut content = div().flex().flex_col().gap_2().p_3().text_size(px(12.));
                 for layer in &detail.layers {

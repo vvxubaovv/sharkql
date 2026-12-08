@@ -100,6 +100,10 @@ CREATE TABLE IF NOT EXISTS frames (
 
     layers              VARCHAR,        -- 完整 EK layers JSON 文本；M2 可切换 DuckDB JSON 类型
     raw                 BLOB,           -- tshark -T ek -x 提供的原始帧字节（字节视图 / frame contains）
+    tcp_retransmission          BOOLEAN,
+    tcp_fast_retransmission     BOOLEAN,
+    tcp_spurious_retransmission BOOLEAN,
+    tcp_out_of_order            BOOLEAN,
     pcap_offset         BIGINT,
     pcap_caplen         INTEGER,
 

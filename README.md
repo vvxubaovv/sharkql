@@ -51,7 +51,7 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 插件：`settings`、`dissector`、`store`、`filter`、`capture-manager`、`i18n`、`workbench`。
 - 文件导入（`pcap` / `pcapng`），tshark 自动发现；不支持实时抓包（按确认放 M5）。
 - 包列表（虚拟列表）、选中包详情（按 EK layers 分组）、状态栏。
-- 过滤器：`ip.addr` / CIDR、`tcp.port` / `udp.port`、`tcp.stream`、`tcp.flags.*`、`http.request.method`、`dns.qry.name`、`frame contains 47:45:54`、`tcp contains ...`、`frame.time_relative <= 0.1`、`!(arp || icmp)` 等；错误显示在过滤栏。
+- 过滤器：`ip.addr` / CIDR、`tcp.port` / `udp.port`、`tcp.stream`、`tcp.flags.*` / `tcp.flags.reset`、`tcp.analysis.retransmission` / `fast_retransmission` / `spurious_retransmission` / `out_of_order` / `flags`、`http.request.method`、`dns.qry.name`、`frame contains 47:45:54`、`tcp contains ...`、`frame.time_relative <= 0.1`、`!(arp || icmp)` 等；错误显示在过滤栏。
 - 显示过滤器应用后展示参数已内联的等价 SQL，并支持一键复制；SQL 查询模式已移除。
 - 字节视图：始终显示完整帧的 Hex + ASCII；选中精确树中的协议/字段后，对应 `pos/size` 字节用橙色高亮。
 - Wireshark 精确树：协议行同层显示（Frame、Ethernet、IP、TCP/HTTP），字段缩进一层；默认全部协议折叠，生成精确树期间显示解析状态、不会先展开再收起；展开/折叠只影响该协议的字段，不收起其他协议；点击协议或字段同时选中并按范围高亮字节，15 秒超时保护。

@@ -623,6 +623,15 @@ impl Compiler {
 
     fn exists(&mut self, field: &str) -> Result<String, FilterError> {
         self.note(field);
+        if let Some(column) = analysis_column(field) {
+            return Ok(format!("{column} = TRUE"));
+        }
+        if field == "tcp.analysis.flags" {
+            return Ok(analysis_any_sql());
+        }
+        if field == "tcp.flags.reset" {
+            return Ok("(tcp_flags IS NOT NULL AND (tcp_flags & 4) <> 0)".into());
+        }
         if is_protocol(field) {
             if field == "frame" {
                 return Ok("TRUE".into());
@@ -757,6 +766,55 @@ impl Compiler {
             self.params.push(value.clone());
             self.params.push(value);
             return Ok(sql);
+        }
+        if let Some(column) = analysis_column(field) {
+            let value = match literal {
+                Literal::Int(value) => *value,
+                _ => {
+                    return Err(FilterError {
+                        message: format!("`{field}` expects 0 or 1"),
+                        position: 0,
+                    })
+                }
+            };
+            if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                return Err(FilterError {
+                    message: format!("`{field}` only supports == and !="),
+                    position: 0,
+                });
+            }
+            let true_expr = format!("(ip_proto = 6 AND {column} = TRUE)");
+            return Ok(match (op, value != 0) {
+                (CmpOp::Eq, true) => true_expr,
+                (CmpOp::Eq, false) => format!("(COALESCE(ip_proto, 0) <> 6 OR {column} = FALSE)"),
+                (CmpOp::Ne, true) => format!("(COALESCE(ip_proto, 0) <> 6 OR {column} = FALSE)"),
+                (CmpOp::Ne, false) => true_expr,
+                _ => unreachable!(),
+            });
+        }
+        if field == "tcp.analysis.flags" {
+            let value = match literal {
+                Literal::Int(value) => *value,
+                _ => {
+                    return Err(FilterError {
+                        message: "`tcp.analysis.flags` expects 0 or 1".into(),
+                        position: 0,
+                    })
+                }
+            };
+            if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                return Err(FilterError {
+                    message: "`tcp.analysis.flags` only supports == and !=".into(),
+                    position: 0,
+                });
+            }
+            let any = analysis_any_sql();
+            return Ok(match (op, value != 0) {
+                (CmpOp::Eq, true) => any,
+                (CmpOp::Eq, false) | (CmpOp::Ne, true) => format!("NOT {any}"),
+                (CmpOp::Ne, false) => any,
+                _ => unreachable!(),
+            });
         }
         if let Some(mask) = flag_mask(field) {
             let value = match literal {
@@ -1028,11 +1086,27 @@ fn is_protocol(field: &str) -> bool {
     )
 }
 
+fn analysis_column(field: &str) -> Option<&'static str> {
+    match field {
+        "tcp.analysis.retransmission" => Some("tcp_retransmission"),
+        "tcp.analysis.fast_retransmission" => Some("tcp_fast_retransmission"),
+        "tcp.analysis.spurious_retransmission" => Some("tcp_spurious_retransmission"),
+        "tcp.analysis.out_of_order" => Some("tcp_out_of_order"),
+        _ => None,
+    }
+}
+
+fn analysis_any_sql() -> String {
+    "(COALESCE(tcp_retransmission, FALSE) OR COALESCE(tcp_fast_retransmission, FALSE) \
+     OR COALESCE(tcp_spurious_retransmission, FALSE) OR COALESCE(tcp_out_of_order, FALSE))"
+        .to_string()
+}
+
 fn flag_mask(field: &str) -> Option<u8> {
     match field {
         "tcp.flags.fin" => Some(0x01),
         "tcp.flags.syn" => Some(0x02),
-        "tcp.flags.rst" => Some(0x04),
+        "tcp.flags.rst" | "tcp.flags.reset" => Some(0x04),
         "tcp.flags.psh" => Some(0x08),
         "tcp.flags.ack" => Some(0x10),
         "tcp.flags.urg" => Some(0x20),
@@ -1121,6 +1195,22 @@ mod tests {
     #[test]
     fn rejects_unknown_field() {
         assert!(compile("ip.srx == 1.2.3.4").is_err());
+    }
+
+    #[test]
+    fn compiles_tcp_analysis_filters() {
+        for field in [
+            "tcp.analysis.retransmission",
+            "tcp.analysis.fast_retransmission",
+            "tcp.analysis.spurious_retransmission",
+            "tcp.analysis.out_of_order",
+            "tcp.flags.reset",
+        ] {
+            assert!(compile(field).is_ok(), "bare {field}");
+            let compiled = compile(&format!("{field} == 1")).unwrap();
+            assert!(!compiled.sql.is_empty(), "comparison {field}");
+        }
+        assert!(compile("tcp.analysis.flags == 1").is_ok());
     }
 
     #[test]

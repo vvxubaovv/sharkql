@@ -64,6 +64,8 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 关闭捕获：关闭 DuckDB 连接、清空列表/详情，回到欢迎页。
 - 设置页：tshark 路径。AI Provider 模板（DeepSeek/OpenAI/Ollama/Custom）。Base URL、模型、API Key（Windows 凭据管理器）。保存 tshark 路径后立即重新探测，不需要重启。
 - 捕获缓存：按源文件规范路径 + 大小 + mtime 生成稳定 DuckDB 缓存；同一文件再次打开直接复用，不再重新跑 tshark。
+- 导入管线：tshark 单进程解析，EK JSON 交给 4 个并行 worker 反序列化，再按帧序批量写入 DuckDB；DuckDB 仍保持单写连接以避免锁竞争。
+- 导入进度：状态栏显示已导入帧数、按源文件大小估算的百分比和进度条。
 - AI 对话支持连续多轮；发给 Provider 的系统提示始终只有一份。
 - 顶栏不再重复放「打开捕获」；从欢迎页打开，关闭当前捕获后可重新打开。
 - 命令行直接打开：`sharkql.exe path\to\capture.pcapng`。

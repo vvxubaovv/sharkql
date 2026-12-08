@@ -110,30 +110,14 @@ pub fn parse(xml: &str, frame_no: i64, raw: Vec<u8>) -> Result<ExactDetail> {
     }
 
     let mut items = Vec::new();
-    let mut active: Vec<(u64, u64, u16)> = Vec::new();
     for protocol in protocols {
         if protocol.hidden || protocol.name == "geninfo" {
             continue;
         }
-        let start = u64::from(protocol.pos);
-        let end = start + u64::from(protocol.size);
-        let has_range = protocol.size > 0;
-        // PDML protocols are siblings ordered by dissector nesting. Attach a
-        // protocol under the deepest previous protocol whose byte range starts
-        // at or before it. The end is inclusive because a payload dissector
-        // often starts exactly at the transport header's end.
-        while let Some((parent_start, parent_end, _)) = active.last().copied() {
-            if start >= parent_start && (!has_range || start <= parent_end) {
-                break;
-            }
-            active.pop();
-        }
-        let level = active.last().map(|(_, _, level)| level + 1).unwrap_or(0);
-        if has_range {
-            active.push((start, end, level));
-        }
+        // Wireshark renders Frame, Ethernet, IP, TCP, ... as sibling rows at
+        // the same indentation. Only their fields are nested one level deeper.
         items.push(ExactItem {
-            depth: level,
+            depth: 0,
             label: protocol.label.clone(),
             value: String::new(),
             pos: protocol.pos,
@@ -141,7 +125,7 @@ pub fn parse(xml: &str, frame_no: i64, raw: Vec<u8>) -> Result<ExactDetail> {
             is_proto: true,
         });
         for child in &protocol.children {
-            flatten_fields(child, level + 1, &mut items);
+            flatten_fields(child, 1, &mut items);
         }
     }
 
@@ -206,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn nests_sibling_protocols_by_byte_range() {
+    fn keeps_protocols_as_sibling_rows() {
         let xml = r#"<pdml><packet>
             <proto name="frame" showname="Frame 1" pos="0" size="100">
               <field name="frame.number" showname="Frame Number: 1" show="1" size="0" pos="0"/>
@@ -226,10 +210,16 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(depth("Frame 1"), 0);
-        assert_eq!(depth("Ethernet II"), 1);
-        assert_eq!(depth("Internet Protocol"), 2);
-        assert_eq!(depth("TCP"), 3);
-        assert_eq!(depth("HTTP"), 4);
+        assert_eq!(depth("Ethernet II"), 0);
+        assert_eq!(depth("Internet Protocol"), 0);
+        assert_eq!(depth("TCP"), 0);
+        assert_eq!(depth("HTTP"), 0);
+        let frame_number = parsed
+            .items
+            .iter()
+            .find(|item| item.label == "Frame Number")
+            .unwrap();
+        assert_eq!(frame_number.depth, 1);
     }
 }
 

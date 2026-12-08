@@ -153,6 +153,20 @@ pub struct QueryResult {
     pub sql: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ProtocolStat {
+    pub protocol: String,
+    pub frames: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CaptureStats {
+    pub frames: u64,
+    pub bytes: u64,
+    pub protocols: Vec<ProtocolStat>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ImportEvent {
     Started { path: String },
@@ -185,6 +199,7 @@ impl std::ops::Deref for Settings {
 pub trait CaptureApi: Send + Sync {
     fn open_file(&self, path: PathBuf, events: Sender<ImportEvent>) -> anyhow::Result<()>;
     fn query(&self, filter: &str, offset: usize, limit: usize) -> anyhow::Result<QueryResult>;
+    fn stats(&self) -> anyhow::Result<CaptureStats>;
     fn filter_sql(&self, filter: &str) -> anyhow::Result<String>;
     fn detail(&self, frame_no: i64) -> anyhow::Result<FrameDetail>;
     fn exact_detail(&self, frame_no: i64) -> anyhow::Result<ExactDetail>;

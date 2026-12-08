@@ -16,6 +16,7 @@
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
+| `capture_stats` | — | 帧数、总字节数、协议分布 |
 | `capture_info` | — | 当前捕获路径、帧数、是否导入中 |
 | `packet_query` | `filter`、`limit`（≤50）、`offset` | 帧号、时间、源/目的、协议、长度、Info、stream |
 | `packet_get` | `frame_no` | EK 协议字段树（最多 200 字段/层） |
@@ -57,7 +58,7 @@
 
 ```text
 POST /mcp initialize                  -> protocolVersion 2025-06-18
-POST /mcp tools/list                  -> capture_info, packet_query, packet_get, stream_follow, filter_check
+POST /mcp tools/list                  -> capture_info, capture_stats, packet_query, packet_get, stream_follow, filter_check
 POST /mcp packet_query tcp.port == 80 -> 7 rows
 POST /mcp stream_follow tcp 0          -> client 85 bytes + server 114 bytes
 stdio bridge capture_info              -> frames=8

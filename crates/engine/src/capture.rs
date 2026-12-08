@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context as _, Result};
 use async_channel::Sender;
 use sharkql_api::{
-    Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent, QueryResult, Settings,
-    StreamProtocol,
+    CaptureStats, Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent,
+    QueryResult, Settings, StreamProtocol,
 };
 use wait_timeout::ChildExt;
 
@@ -484,6 +484,10 @@ impl sharkql_api::CaptureApi for CaptureManager {
 
     fn detail(&self, frame_no: i64) -> Result<FrameDetail> {
         self.store.detail(frame_no)
+    }
+
+    fn stats(&self) -> Result<CaptureStats> {
+        self.store.stats()
     }
 
     fn filter_sql(&self, filter: &str) -> Result<String> {

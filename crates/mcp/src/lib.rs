@@ -52,6 +52,16 @@ impl McpTools {
                 }),
             },
             ToolDef {
+                name: "capture_stats",
+                description:
+                    "Return the active capture's frame/byte totals and protocol distribution. Prefer this for statistics instead of paging through packets.",
+                schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
                 name: "packet_query",
                 description:
                     "Query packets with a Wireshark display filter. Returns at most 50 rows.",
@@ -104,6 +114,7 @@ impl McpTools {
     pub fn call(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         let result = match name {
             "capture_info" => self.capture_info(),
+            "capture_stats" => self.capture_stats(),
             "packet_query" => self.packet_query(args),
             "packet_get" => self.packet_get(args),
             "stream_follow" => self.stream_follow(args),
@@ -128,6 +139,26 @@ impl McpTools {
             "path": self.capture.current_path().map(|path| path.display().to_string()),
             "frames": count,
             "importing": self.capture.is_importing(),
+        }))?)
+    }
+
+    fn capture_stats(&self) -> Result<String> {
+        let stats = self.capture.stats()?;
+        let protocols = stats
+            .protocols
+            .iter()
+            .map(|item| {
+                json!({
+                    "protocol": item.protocol,
+                    "frames": item.frames,
+                    "bytes": item.bytes,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::to_string_pretty(&json!({
+            "frames": stats.frames,
+            "bytes": stats.bytes,
+            "protocols": protocols,
         }))?)
     }
 

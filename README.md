@@ -56,7 +56,7 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 字节视图：始终显示完整帧的 Hex + ASCII；选中精确树中的协议/字段后，对应 `pos/size` 字节用橙色高亮。
 - Wireshark 精确树：协议行同层显示（Frame、Ethernet、IP、TCP/HTTP），字段缩进一层；默认全部协议折叠，生成精确树期间显示解析状态、不会先展开再收起；展开/折叠只影响该协议的字段，不收起其他协议；点击协议或字段同时选中并按范围高亮字节，15 秒超时保护。
 - 追踪 TCP/UDP 流：选中任意 TCP/UDP 包，点详情栏右上「追踪 TCP 流 / 追踪 UDP 流」，按 `tcp.stream` / `udp.stream` 重组并显示客户端/服务器负载；TCP 按 seq 去重/排序/标记缺口，非打印字节显示为 `.`。
-- MCP Server：`127.0.0.1:8787/mcp`，Bearer Token（`%APPDATA%\SharkQL\mcp-token`），工具 `capture_info`、`packet_query`、`packet_get`、`stream_follow`、`filter_check`。
+- MCP Server：`127.0.0.1:8787/mcp`，Bearer Token（`%APPDATA%\SharkQL\mcp-token`），工具 `capture_info`、`capture_stats`、`packet_query`、`packet_get`、`stream_follow`、`filter_check`。
 - stdio bridge：`sharkql-mcp.exe`，把 MCP stdio 客户端桥接到运行中的应用。
 - AI 助手：顶部栏右侧全高侧边栏，不占用包详情位置；聊天时包列表和包详情都保持可见；含复制对话、新对话、设置、捕获上下文栏、多行输入、`Ctrl+Enter` 发送、Markdown 回复渲染；AI 栏宽度与详情/字节分隔线均可拖动；OpenAI-compatible Provider + 工具调用循环；与外部 MCP 客户端共享同一套 `McpTools`。
 - 设置页关闭：右上「关闭」、底部「返回」，或点击卡片外空白区域；点卡片内部不会误关闭。
@@ -165,7 +165,7 @@ Token 在 `%APPDATA%\SharkQL\mcp-token`，设置页只显示掩码；可用 `SHA
 }
 ```
 
-工具：`capture_info`、`packet_query`、`packet_get`、`stream_follow`、`filter_check`。
+工具：`capture_info`、`capture_stats`、`packet_query`、`packet_get`、`stream_follow`、`filter_check`。
 
 AI 助手在顶部栏「AI 助手」打开右侧全高侧边栏，包列表和包详情保持可见；Provider/模型/Key 在设置页配置。它和外部 MCP 客户端共用同一套 `McpTools`，通过 OpenAI-compatible `tool_calls` 循环调用。
 

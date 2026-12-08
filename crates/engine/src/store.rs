@@ -13,7 +13,8 @@ use duckdb::types::Value;
 use duckdb::{appender_params_from_iter, params_from_iter, Connection};
 use parking_lot::Mutex;
 use sharkql_api::{
-    FollowChunk, FollowDirection, FollowStream, FrameDetail, FrameRow, QueryResult, StreamProtocol,
+    CaptureStats, FollowChunk, FollowDirection, FollowStream, FrameDetail, FrameRow, ProtocolStat,
+    QueryResult, StreamProtocol,
 };
 
 use crate::filter::CompiledFilter;
@@ -217,6 +218,42 @@ impl Store {
             filtered: filtered.max(0) as u64,
             elapsed_ms: started.elapsed().as_millis() as u64,
             sql: rows_sql,
+        })
+    }
+
+    pub fn stats(&self) -> Result<CaptureStats> {
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let (frames, bytes): (i64, i64) = connection.query_row(
+            "SELECT count(*), COALESCE(sum(frame_len), 0) FROM frames",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let mut statement = connection.prepare(
+            "SELECT COALESCE(NULLIF(top_protocol, ''), 'UNKNOWN') AS protocol, \
+                    count(*) AS frames, COALESCE(sum(frame_len), 0) AS bytes \
+             FROM frames GROUP BY 1 ORDER BY frames DESC LIMIT 32",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut protocols = Vec::new();
+        while let Some(row) = rows.next()? {
+            let protocol: String = row.get(0)?;
+            let frames: i64 = row.get(1)?;
+            let bytes: i64 = row.get(2)?;
+            protocols.push(ProtocolStat {
+                protocol,
+                frames: frames.max(0) as u64,
+                bytes: bytes.max(0) as u64,
+            });
+        }
+
+        Ok(CaptureStats {
+            frames: frames.max(0) as u64,
+            bytes: bytes.max(0) as u64,
+            protocols,
         })
     }
 

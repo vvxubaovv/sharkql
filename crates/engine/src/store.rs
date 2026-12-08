@@ -57,7 +57,11 @@ CREATE TABLE IF NOT EXISTS frames (
     tls_sni        VARCHAR,
     info           VARCHAR,
     layers         VARCHAR,
-    raw            BLOB
+    raw            BLOB,
+    tcp_retransmission          BOOLEAN,
+    tcp_fast_retransmission     BOOLEAN,
+    tcp_spurious_retransmission BOOLEAN,
+    tcp_out_of_order            BOOLEAN
 );
 
 CREATE TABLE IF NOT EXISTS cache_meta (
@@ -435,6 +439,10 @@ fn row_values(row: &FrameRow) -> Vec<Value> {
         } else {
             Value::Blob(row.raw.clone())
         },
+        Value::Boolean(row.tcp_retransmission),
+        Value::Boolean(row.tcp_fast_retransmission),
+        Value::Boolean(row.tcp_spurious_retransmission),
+        Value::Boolean(row.tcp_out_of_order),
     ]
 }
 

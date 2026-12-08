@@ -229,6 +229,16 @@ pub fn parse_layers(layers: &Value, fallback_frame_no: i64) -> Option<FrameRow> 
     let tcp_seq = hex_integer(layers, "tcp", "tcp_tcp_seq_raw");
     let tcp_ack = hex_integer(layers, "tcp", "tcp_tcp_ack_raw");
     let tcp_window = integer(layers, "tcp", "tcp_tcp_window_size");
+    // `tshark -T ek` does not expose tcp.analysis.* booleans directly; it
+    // attaches an expert message to the TCP layer. Derive the flags from those
+    // messages so display filters can use them without a second tshark pass.
+    let expert_text = serde_json::to_string(layers)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let tcp_retransmission = expert_text.contains("retransmission");
+    let tcp_fast_retransmission = expert_text.contains("fast retransmission");
+    let tcp_spurious_retransmission = expert_text.contains("spurious retransmission");
+    let tcp_out_of_order = expert_text.contains("out of order") || expert_text.contains("out-of-order");
     let tcp_payload = text(layers, "tcp", "tcp_tcp_payload_raw")
         .or_else(|| text(layers, "tcp", "tcp_tcp_payload"))
         .and_then(|value| parse_hex_bytes(&value))
@@ -310,6 +320,10 @@ pub fn parse_layers(layers: &Value, fallback_frame_no: i64) -> Option<FrameRow> 
         udp_stream,
         tcp_flags,
         tcp_len,
+        tcp_retransmission,
+        tcp_fast_retransmission,
+        tcp_spurious_retransmission,
+        tcp_out_of_order,
         tcp_seq,
         tcp_ack,
         tcp_window,
@@ -367,6 +381,36 @@ pub fn detail_from_layers(frame_no: i64, layers: &Value) -> sharkql_api::FrameDe
         frame_no,
         layers: result,
         raw: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn derives_tcp_analysis_flags_from_expert_messages() {
+        let rows = [
+            ("This frame is a (suspected) retransmission", true, false, false),
+            ("This frame is a (suspected) fast retransmission", true, true, false),
+            ("This frame is a (suspected) spurious retransmission", true, false, true),
+            ("This frame is out of order", false, false, false),
+        ];
+        for (message, retransmission, fast, spurious) in rows {
+            let layers = json!({
+                "tcp": {"_ws_expert": {"_ws_expert__ws_expert_message": message}}
+            });
+            let row = parse_layers(&layers, 7).unwrap();
+            assert_eq!(row.tcp_retransmission, retransmission, "{message}");
+            assert_eq!(row.tcp_fast_retransmission, fast, "{message}");
+            assert_eq!(row.tcp_spurious_retransmission, spurious, "{message}");
+            assert_eq!(
+                row.tcp_out_of_order,
+                message.contains("out of order"),
+                "{message}"
+            );
+        }
     }
 }
 

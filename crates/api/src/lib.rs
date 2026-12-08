@@ -196,6 +196,8 @@ pub trait CaptureApi: Send + Sync {
     fn frame_count(&self) -> anyhow::Result<u64>;
     fn current_path(&self) -> Option<PathBuf>;
     fn is_importing(&self) -> bool;
+    /// Re-detect tshark after settings change. `None` means auto-detect.
+    fn reload_tshark(&self, path: Option<String>) -> anyhow::Result<()>;
     fn close(&self) -> anyhow::Result<()>;
 }
 

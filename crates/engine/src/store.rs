@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS frames (
     raw            BLOB
 );
 
+CREATE TABLE IF NOT EXISTS cache_meta (
+    key   VARCHAR PRIMARY KEY,
+    value VARCHAR
+);
+
 "#;
 
 pub struct Store {
@@ -116,9 +121,27 @@ impl Store {
     pub fn finish_import(&self) -> Result<()> {
         let guard = self.connection.lock();
         if let Some(connection) = guard.as_ref() {
-            connection.execute_batch("CHECKPOINT;")?;
+            connection.execute_batch(
+                "INSERT OR REPLACE INTO cache_meta(key, value) VALUES ('complete', '1');\
+                 CHECKPOINT;",
+            )?;
         }
         Ok(())
+    }
+
+    pub fn is_import_complete(&self) -> Result<bool> {
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let complete: Option<String> = connection
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'complete'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(complete.as_deref() == Some("1"))
     }
 
     pub fn frame_count(&self) -> Result<u64> {

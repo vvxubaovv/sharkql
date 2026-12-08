@@ -35,9 +35,14 @@ impl Dissector {
         let explicit = settings
             .tshark_path()
             .filter(|path| !path.trim().is_empty())
-            .map(PathBuf::from)
-            .filter(|path| path.exists());
+            .map(PathBuf::from);
+        Self::locate_with(explicit)
+    }
 
+    /// Re-run discovery with an optional explicit tshark path. `None` means
+    /// auto-detect from PATH / the standard Wireshark install locations.
+    pub fn locate_with(explicit: Option<PathBuf>) -> Self {
+        let explicit = explicit.filter(|path| path.exists());
         let mut candidates = Vec::new();
         if let Some(path) = explicit {
             candidates.push(path);
@@ -308,7 +313,7 @@ impl FilterService {
 }
 
 pub struct CaptureManager {
-    dissector: Arc<Dissector>,
+    dissector: parking_lot::RwLock<Arc<Dissector>>,
     store: Arc<Store>,
     filter: Arc<FilterService>,
     current: parking_lot::Mutex<Option<PathBuf>>,
@@ -322,7 +327,7 @@ impl CaptureManager {
         filter: Arc<FilterService>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            dissector,
+            dissector: parking_lot::RwLock::new(dissector),
             store,
             filter,
             current: parking_lot::Mutex::new(None),
@@ -331,17 +336,69 @@ impl CaptureManager {
     }
 
     fn cache_path(&self, source: &Path) -> PathBuf {
+        const CACHE_VERSION: &str = "sharkql-cache-v1";
         let root = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("SharkQL")
             .join("captures");
+        let canonical = source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf());
+        let metadata = std::fs::metadata(&canonical).ok();
+        let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        let modified = metadata
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+
+        // Stable FNV-1a key: same path + size + mtime reuses the same DB.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        };
+        mix(CACHE_VERSION.as_bytes());
+        mix(canonical.to_string_lossy().as_bytes());
+        mix(&size.to_le_bytes());
+        mix(&modified.to_le_bytes());
+
         let stem = source
             .file_stem()
             .and_then(|value| value.to_str())
-            .unwrap_or("capture");
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        root.join(format!("{stem}-{stamp}.duckdb"))
+            .unwrap_or("capture")
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        root.join(format!("{stem}-{hash:016x}.duckdb"))
+    }
+
+    pub fn reload_tshark(&self, path: Option<String>) -> Result<()> {
+        if self.importing.load(Ordering::SeqCst) {
+            return Err(anyhow!("cannot change tshark while importing"));
+        }
+        let path = path
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let next = Dissector::locate_with(path);
+        if next.path().is_none() {
+            return Err(anyhow!(
+                "{}",
+                next.error().unwrap_or("tshark is not available")
+            ));
+        }
+        *self.dissector.write() = Arc::new(next);
+        Ok(())
     }
 }
 
@@ -350,22 +407,48 @@ impl sharkql_api::CaptureApi for CaptureManager {
         if self.importing.load(Ordering::SeqCst) {
             return Err(anyhow!("an import is already running"));
         }
-        if self.dissector.path().is_none() {
+        let dissector = self.dissector.read().clone();
+        if dissector.path().is_none() {
             return Err(anyhow!(
                 "{}",
-                self.dissector.error().unwrap_or("tshark is not available")
+                dissector.error().unwrap_or("tshark is not available")
             ));
         }
 
         let database = self.cache_path(&path);
+
+        // Reuse a completed cache for the same source path/size/mtime.
+        if database.is_file() {
+            if self.store.open(&database).is_ok()
+                && self.store.is_import_complete().unwrap_or(false)
+            {
+                let frames = self.store.frame_count().unwrap_or(0);
+                if frames > 0 {
+                    *self.current.lock() = Some(path.clone());
+                    let _ = events.try_send(ImportEvent::Started {
+                        path: path.display().to_string(),
+                    });
+                    let _ = events.try_send(ImportEvent::Progress { frames });
+                    let _ = events.try_send(ImportEvent::Finished {
+                        frames,
+                        elapsed_ms: 0,
+                    });
+                    return Ok(());
+                }
+            }
+            // Incomplete/corrupt cache: remove it before starting over.
+            self.store.close();
+            let _ = std::fs::remove_file(&database);
+            let _ = std::fs::remove_file(database.with_extension("wal"));
+        }
+
         self.store.open(&database)?;
         *self.current.lock() = Some(path.clone());
         self.importing.store(true, Ordering::SeqCst);
-
-        let dissector = self.dissector.clone();
         let store = self.store.clone();
         let events_for_thread = events.clone();
         let path_for_thread = path.clone();
+        let database_for_thread = database.clone();
         let importing = self.importing.clone();
 
         std::thread::Builder::new()
@@ -374,7 +457,12 @@ impl sharkql_api::CaptureApi for CaptureManager {
                 let result = dissector.import_file(&path_for_thread, &events_for_thread, |batch| {
                     store.insert_batch(&batch)
                 });
-                let _ = store.finish_import();
+                let finished = result.is_ok() && store.finish_import().is_ok();
+                if !finished {
+                    store.close();
+                    let _ = std::fs::remove_file(&database_for_thread);
+                    let _ = std::fs::remove_file(database_for_thread.with_extension("wal"));
+                }
                 importing.store(false, Ordering::SeqCst);
                 if let Err(error) = result {
                     let _ = events_for_thread.try_send(ImportEvent::Failed {
@@ -415,7 +503,8 @@ impl sharkql_api::CaptureApi for CaptureManager {
             .tempfile()
             .context("create PDML temp pcap")?;
         std::fs::write(temp.path(), pcap).context("write PDML temp pcap")?;
-        let xml = self.dissector.pdml(temp.path())?;
+        let dissector = self.dissector.read().clone();
+        let xml = dissector.pdml(temp.path())?;
         crate::pdml::parse(&xml, frame_no, raw)
     }
 
@@ -433,6 +522,10 @@ impl sharkql_api::CaptureApi for CaptureManager {
 
     fn is_importing(&self) -> bool {
         self.importing.load(Ordering::SeqCst)
+    }
+
+    fn reload_tshark(&self, path: Option<String>) -> Result<()> {
+        CaptureManager::reload_tshark(self, path)
     }
 
     fn close(&self) -> Result<()> {

@@ -67,6 +67,10 @@ pub fn run_agent(
     if config.model.trim().is_empty() {
         return Err(anyhow!("AI model is empty; configure it in Settings"));
     }
+    // Keep exactly one system message at the front. The UI stores the full
+    // prior conversation (including the previous system prompt), so blindly
+    // inserting another one breaks follow-up turns on strict providers.
+    messages.retain(|message| message.role != "system");
     messages.insert(
         0,
         AiMessage::system(

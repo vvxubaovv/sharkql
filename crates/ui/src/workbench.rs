@@ -709,7 +709,10 @@ impl WorkbenchView {
         if let Err(error) = self.settings.set_ai(&self.ai_template, &base, &model) {
             errors.push(error.to_string());
         }
-        if let Err(error) = self.settings.set_tshark_path(tshark) {
+        if let Err(error) = self.settings.set_tshark_path(tshark.clone()) {
+            errors.push(error.to_string());
+        }
+        if let Err(error) = self.capture.reload_tshark(tshark) {
             errors.push(error.to_string());
         }
         if let Err(error) = self.settings.save_api_key(&self.ai_template, &key) {
@@ -770,12 +773,6 @@ impl WorkbenchView {
                     ),
             )
             .child(div().flex_1())
-            .child(
-                Button::new("open")
-                    .primary()
-                    .label(self.i18n.t("action.open"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_file(window, cx))),
-            )
             .when(self.capture.current_path().is_some(), |el| {
                 el.child(
                     Button::new("close-capture")

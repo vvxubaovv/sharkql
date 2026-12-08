@@ -62,7 +62,10 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 设置页关闭：右上「关闭」、底部「返回」，或点击卡片外空白区域；点卡片内部不会误关闭。
 - Shark Dark / Light：品牌背景 `#0F141B`、橙色 `#FFA726` 强调，按钮/选中/列表都使用品牌色。语言/主题只在设置页切换，顶部栏不再放快捷按钮。
 - 关闭捕获：关闭 DuckDB 连接、清空列表/详情，回到欢迎页。
-- 设置页：tshark 路径、AI Provider 模板（DeepSeek/OpenAI/Ollama/Custom）、Base URL、模型、API Key（Windows 凭据管理器）。
+- 设置页：tshark 路径。AI Provider 模板（DeepSeek/OpenAI/Ollama/Custom）。Base URL、模型、API Key（Windows 凭据管理器）。保存 tshark 路径后立即重新探测，不需要重启。
+- 捕获缓存：按源文件规范路径 + 大小 + mtime 生成稳定 DuckDB 缓存；同一文件再次打开直接复用，不再重新跑 tshark。
+- AI 对话支持连续多轮；发给 Provider 的系统提示始终只有一份。
+- 顶栏不再重复放「打开捕获」；从欢迎页打开，关闭当前捕获后可重新打开。
 - 命令行直接打开：`sharkql.exe path\to\capture.pcapng`。
 - Windows GUI 子系统：不弹出黑色控制台窗口；日志写入 `%APPDATA%\SharkQL\logs\sharkql.log`。
 

@@ -246,15 +246,21 @@ pub fn run_agent(
                 "AI tool call {name}: {}",
                 arguments.to_string().chars().take(300).collect::<String>()
             );
-            let mut output = match tools.call(name, &arguments) {
-                Ok(output) => output,
-                Err(error) => sharkql_mcp::ToolOutput {
+            let mut output = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tools.call(name, &arguments)
+            })) {
+                Ok(Ok(output)) => output,
+                Ok(Err(error)) => sharkql_mcp::ToolOutput {
                     text: error.to_string(),
+                    is_error: true,
+                },
+                Err(_) => sharkql_mcp::ToolOutput {
+                    text: format!("MCP tool `{name}` panicked; conversation recovered"),
                     is_error: true,
                 },
             };
             if output.text.len() > 20_000 {
-                output.text.truncate(20_000);
+                output.text = output.text.chars().take(20_000).collect();
                 output.text.push_str("\n... [truncated]");
             }
             messages.push(AiMessage {

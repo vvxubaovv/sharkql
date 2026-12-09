@@ -134,6 +134,11 @@ fn make_info(
     tcp_seq: Option<i64>,
     tcp_ack: Option<i64>,
     tcp_len: Option<i32>,
+    tcp_retransmission: bool,
+    tcp_fast_retransmission: bool,
+    tcp_spurious_retransmission: bool,
+    tcp_out_of_order: bool,
+    tcp_keep_alive: bool,
 ) -> String {
     if !http_method.is_empty() {
         return format!("{http_method} {http_uri}");
@@ -149,8 +154,21 @@ fn make_info(
     }
     if top_protocol == "tcp" {
         let flags = tcp_flags.map(flags_text).unwrap_or_default();
+        let prefix = if tcp_spurious_retransmission {
+            "[TCP Spurious Retransmission] "
+        } else if tcp_fast_retransmission {
+            "[TCP Fast Retransmission] "
+        } else if tcp_retransmission {
+            "[TCP Retransmission] "
+        } else if tcp_out_of_order {
+            "[TCP Out-Of-Order] "
+        } else if tcp_keep_alive {
+            "[TCP Keep-Alive] "
+        } else {
+            ""
+        };
         return format!(
-            "{} -> {} [{}] Seq={} Ack={} Len={}",
+            "{prefix}{} -> {} [{}] Seq={} Ack={} Len={}",
             src_port.unwrap_or(0),
             dst_port.unwrap_or(0),
             flags,
@@ -238,7 +256,10 @@ pub fn parse_layers(layers: &Value, fallback_frame_no: i64) -> Option<FrameRow> 
     let tcp_retransmission = expert_text.contains("retransmission");
     let tcp_fast_retransmission = expert_text.contains("fast retransmission");
     let tcp_spurious_retransmission = expert_text.contains("spurious retransmission");
-    let tcp_out_of_order = expert_text.contains("out of order") || expert_text.contains("out-of-order");
+    let tcp_out_of_order =
+        expert_text.contains("out of order") || expert_text.contains("out-of-order");
+    let tcp_keep_alive =
+        expert_text.contains("keep-alive") || expert_text.contains("keep alive");
     let tcp_payload = text(layers, "tcp", "tcp_tcp_payload_raw")
         .or_else(|| text(layers, "tcp", "tcp_tcp_payload"))
         .and_then(|value| parse_hex_bytes(&value))
@@ -293,6 +314,11 @@ pub fn parse_layers(layers: &Value, fallback_frame_no: i64) -> Option<FrameRow> 
         tcp_seq,
         tcp_ack,
         tcp_len,
+        tcp_retransmission,
+        tcp_fast_retransmission,
+        tcp_spurious_retransmission,
+        tcp_out_of_order,
+        tcp_keep_alive,
     );
 
     Some(FrameRow {
@@ -388,6 +414,20 @@ pub fn detail_from_layers(frame_no: i64, layers: &Value) -> sharkql_api::FrameDe
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn composes_tcp_expert_info() {
+        let layers = json!({
+            "frame": {"frame_frame_number": "7", "frame_frame_protocols": "eth:ip:tcp"},
+            "tcp": {
+                "tcp_tcp_srcport": "9200",
+                "tcp_tcp_dstport": "9441",
+                "_ws_expert": {"_ws_expert__ws_expert_message": "This frame is a (suspected) retransmission"}
+            }
+        });
+        let row = parse_layers(&layers, 7).unwrap();
+        assert!(row.info.starts_with("[TCP Retransmission] 9200 -> 9441"), "{}", row.info);
+    }
 
     #[test]
     fn derives_tcp_analysis_flags_from_expert_messages() {

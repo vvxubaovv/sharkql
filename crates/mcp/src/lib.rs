@@ -324,7 +324,7 @@ fn stream_text(stream: &FollowStream) -> String {
         }
     }
     if out.len() > 50_000 {
-        out.truncate(50_000);
+        out = out.chars().take(50_000).collect();
         out.push_str("\n... [truncated]\n");
     }
     out
@@ -617,4 +617,28 @@ fn random_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sharkql_api::{FollowChunk, FollowStream};
+
+    #[test]
+    fn truncates_stream_text_at_utf8_boundary() {
+        let stream = FollowStream {
+            protocol: StreamProtocol::Tcp,
+            client: "a".into(),
+            server: "b".into(),
+            chunks: vec![FollowChunk {
+                frame_no: 1,
+                from_client: true,
+                data: "流".repeat(30_000).into_bytes(),
+            }],
+            ..FollowStream::default()
+        };
+        let text = stream_text(&stream);
+        assert!(text.contains("[truncated]"));
+        assert!(text.is_char_boundary(text.len()));
+    }
 }

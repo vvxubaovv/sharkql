@@ -11,6 +11,9 @@ pub struct AiMessage {
     pub tool_calls: Option<Value>,
     pub tool_call_id: Option<String>,
     pub name: Option<String>,
+    /// GLM reasoning models return this alongside tool calls and expect it to
+    /// be echoed when the tool result is sent back.
+    pub reasoning_content: Option<String>,
 }
 
 impl AiMessage {
@@ -21,6 +24,7 @@ impl AiMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -31,20 +35,29 @@ impl AiMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
     fn to_wire(&self) -> Value {
-        let mut value = json!({"role": self.role, "content": self.content});
+        let mut value = json!({"role": self.role});
+        if self.role == "assistant" && self.content.is_empty() && self.tool_calls.is_some() {
+            value["content"] = Value::Null;
+        } else {
+            value["content"] = json!(self.content);
+        }
         if let Some(calls) = &self.tool_calls {
             value["tool_calls"] = calls.clone();
         }
         if let Some(id) = &self.tool_call_id {
             value["tool_call_id"] = json!(id);
         }
-        if let Some(name) = &self.name {
-            value["name"] = json!(name);
+        if let Some(reasoning) = &self.reasoning_content {
+            value["reasoning_content"] = json!(reasoning);
         }
+        // OpenAI's tool-message schema does not include a `name` field; some
+        // OpenAI-compatible providers (notably GLM) reject it with HTTP 400.
+        // Keep `name` in the internal message for the UI, never on the wire.
         value
     }
 }
@@ -181,20 +194,28 @@ pub fn run_agent(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let tool_calls = message
+        let raw_tool_calls = message
             .get("tool_calls")
             .and_then(Value::as_array)
             .filter(|calls| !calls.is_empty())
             .cloned();
+        let normalized_calls =
+            raw_tool_calls.map(|calls| normalize_tool_calls(&calls, rounds));
+        let reasoning_content = message
+            .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         messages.push(AiMessage {
             role: "assistant".into(),
             content: content.clone(),
-            tool_calls: tool_calls.clone().map(|calls| json!(calls)),
+            tool_calls: normalized_calls.as_ref().map(|calls| json!(calls)),
             tool_call_id: None,
             name: None,
+            reasoning_content: reasoning_content.clone(),
         });
 
-        let Some(calls) = tool_calls else {
+        let Some(calls) = normalized_calls else {
             return Ok(messages);
         };
         let Some(tools) = &tools else {
@@ -202,12 +223,12 @@ pub fn run_agent(
                 "model requested tools, but MCP tools are unavailable"
             ));
         };
-        for (index, call) in calls.iter().enumerate() {
+        for call in &calls {
             let id = call
                 .get("id")
                 .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("call-{index}"));
+                .unwrap_or("call-0")
+                .to_string();
             let function = call.get("function").cloned().unwrap_or(Value::Null);
             let name = function
                 .get("name")
@@ -225,15 +246,21 @@ pub fn run_agent(
                 "AI tool call {name}: {}",
                 arguments.to_string().chars().take(300).collect::<String>()
             );
-            let mut output = match tools.call(name, &arguments) {
-                Ok(output) => output,
-                Err(error) => sharkql_mcp::ToolOutput {
+            let mut output = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tools.call(name, &arguments)
+            })) {
+                Ok(Ok(output)) => output,
+                Ok(Err(error)) => sharkql_mcp::ToolOutput {
                     text: error.to_string(),
+                    is_error: true,
+                },
+                Err(_) => sharkql_mcp::ToolOutput {
+                    text: format!("MCP tool `{name}` panicked; conversation recovered"),
                     is_error: true,
                 },
             };
             if output.text.len() > 20_000 {
-                output.text.truncate(20_000);
+                output.text = output.text.chars().take(20_000).collect();
                 output.text.push_str("\n... [truncated]");
             }
             messages.push(AiMessage {
@@ -242,9 +269,45 @@ pub fn run_agent(
                 tool_calls: None,
                 tool_call_id: Some(id),
                 name: Some(name.to_string()),
+                reasoning_content: None,
             });
         }
     }
+}
+
+/// Normalize provider-specific tool calls to the OpenAI wire shape. GLM (and
+/// some gateways) omit `id`, use `index`, or return arguments as an object;
+/// echoing those back verbatim can make the follow-up request fail.
+fn normalize_tool_calls(calls: &[Value], round: usize) -> Vec<Value> {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{round}_{index}"));
+            let function = call.get("function").cloned().unwrap_or(Value::Null);
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let arguments = match function.get("arguments") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Null) | None => "{}".to_string(),
+                Some(other) => other.to_string(),
+            };
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": arguments,
+                }
+            })
+        })
+        .collect()
 }
 
 fn chat_endpoint(base_url: &str) -> String {
@@ -253,5 +316,57 @@ fn chat_endpoint(base_url: &str) -> String {
         trimmed.to_string()
     } else {
         format!("{trimmed}/chat/completions")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_provider_specific_tool_calls() {
+        let calls = vec![json!({
+            "index": 0,
+            "function": {
+                "name": "capture_stats",
+                "arguments": {"x": 1}
+            }
+        })];
+        let normalized = normalize_tool_calls(&calls, 3);
+        assert_eq!(normalized[0]["id"], "call_3_0");
+        assert_eq!(normalized[0]["type"], "function");
+        assert_eq!(normalized[0]["function"]["name"], "capture_stats");
+        assert_eq!(normalized[0]["function"]["arguments"], "{\"x\":1}");
+    }
+
+    #[test]
+    fn assistant_tool_call_wire_keeps_reasoning_and_drops_tool_name() {
+        let assistant = AiMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: Some(json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "capture_info", "arguments": "{}"}
+            }])),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: Some("thinking".into()),
+        };
+        let wire = assistant.to_wire();
+        assert!(wire["content"].is_null());
+        assert_eq!(wire["reasoning_content"], "thinking");
+
+        let tool = AiMessage {
+            role: "tool".into(),
+            content: "{}".into(),
+            tool_calls: None,
+            tool_call_id: Some("call_1".into()),
+            name: Some("capture_info".into()),
+            reasoning_content: None,
+        };
+        let wire = tool.to_wire();
+        assert_eq!(wire["tool_call_id"], "call_1");
+        assert!(wire.get("name").is_none());
     }
 }

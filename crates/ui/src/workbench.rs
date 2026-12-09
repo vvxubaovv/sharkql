@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
+use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::ClipboardItem;
 use gpui_kit::prelude::*;
@@ -29,6 +30,7 @@ enum Screen {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ResizeKind {
     Assistant,
+    PacketDetail,
     DetailBytes,
 }
 
@@ -81,7 +83,11 @@ pub struct WorkbenchView {
     mcp_tools: Option<McpTools>,
     mcp_status: Option<std::sync::Arc<parking_lot::Mutex<McpStatus>>>,
     assistant_open: bool,
+    assistant_scroll: ScrollHandle,
+    assistant_follow: bool,
     assistant_width: f32,
+    detail_width: f32,
+    packet_scroll: UniformListScrollHandle,
     assistant_has_key: bool,
     detail_bytes_height: f32,
     resize: Option<ResizeState>,
@@ -181,7 +187,11 @@ impl WorkbenchView {
             mcp_tools,
             mcp_status,
             assistant_open: true,
+            assistant_scroll: ScrollHandle::new(),
+            assistant_follow: true,
             assistant_width: 380.0,
+            detail_width: 340.0,
+            packet_scroll: UniformListScrollHandle::new(),
             assistant_has_key,
             detail_bytes_height: 220.0,
             resize: None,
@@ -457,9 +467,11 @@ impl WorkbenchView {
 
     fn render_resize_handle(&self, kind: ResizeKind, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
-        let vertical = kind == ResizeKind::Assistant;
+        let vertical =
+            matches!(kind, ResizeKind::Assistant | ResizeKind::PacketDetail);
         let id = match kind {
             ResizeKind::Assistant => "resize-assistant",
+            ResizeKind::PacketDetail => "resize-packet-detail",
             ResizeKind::DetailBytes => "resize-detail-bytes",
         };
         div()
@@ -492,6 +504,7 @@ impl WorkbenchView {
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     let start_value = match kind {
                         ResizeKind::Assistant => this.assistant_width,
+                        ResizeKind::PacketDetail => this.detail_width,
                         ResizeKind::DetailBytes => this.detail_bytes_height,
                     };
                     this.resize = Some(ResizeState {
@@ -517,6 +530,10 @@ impl WorkbenchView {
                             this.assistant_width =
                                 (state.start_value - dx).clamp(300.0, 620.0);
                         }
+                        ResizeKind::PacketDetail => {
+                            this.detail_width =
+                                (state.start_value - dx).clamp(260.0, 720.0);
+                        }
                         ResizeKind::DetailBytes => {
                             this.detail_bytes_height =
                                 (state.start_value - dy).clamp(120.0, 520.0);
@@ -531,6 +548,10 @@ impl WorkbenchView {
         self.screen = Screen::Main;
         self.assistant_open = !self.assistant_open;
         self.assistant_error = None;
+        if self.assistant_open {
+            self.assistant_follow = true;
+            self.assistant_scroll.scroll_to_bottom();
+        }
         cx.notify();
     }
 
@@ -556,6 +577,8 @@ impl WorkbenchView {
         self.assistant_loading = false;
         self.assistant_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.assistant_follow = true;
+        self.assistant_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -582,6 +605,8 @@ impl WorkbenchView {
         self.assistant_messages.push(AiMessage::user(text));
         self.assistant_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.assistant_follow = true;
+        self.assistant_scroll.scroll_to_bottom();
         self.assistant_loading = true;
         self.assistant_error = None;
 
@@ -951,6 +976,7 @@ impl WorkbenchView {
                 .h_full()
                 .min_h(px(0.))
                 .child(self.render_packet_list(cx))
+                .child(self.render_resize_handle(ResizeKind::PacketDetail, cx))
                 .child(self.render_detail(cx))
                 .into_any_element()
         };
@@ -1059,12 +1085,12 @@ impl WorkbenchView {
                     .text_size(px(10.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.colors.muted_foreground)
-                    .child(header_cell(self.i18n.t("packets.no"), 64., true))
-                    .child(header_cell(self.i18n.t("packets.time"), 150., false))
-                    .child(header_cell(self.i18n.t("packets.source"), 170., false))
-                    .child(header_cell(self.i18n.t("packets.destination"), 170., false))
-                    .child(header_cell(self.i18n.t("packets.protocol"), 88., false))
-                    .child(header_cell(self.i18n.t("packets.length"), 64., true))
+                    .child(header_cell(self.i18n.t("packets.no"), 56., true))
+                    .child(header_cell(self.i18n.t("packets.time"), 120., false))
+                    .child(header_cell(self.i18n.t("packets.source"), 135., false))
+                    .child(header_cell(self.i18n.t("packets.destination"), 135., false))
+                    .child(header_cell(self.i18n.t("packets.protocol"), 70., false))
+                    .child(header_cell(self.i18n.t("packets.length"), 56., true))
                     .child(header_cell(self.i18n.t("packets.info"), 0., false)),
             )
             .child(
@@ -1090,22 +1116,47 @@ impl WorkbenchView {
                     })
                     .when(!rows.is_empty(), |el| {
                         el.child(
-                            uniform_list("packets", rows.len(), move |range, _window, cx| {
-                                let theme = Theme::global(cx);
-                                let view = view.clone();
-                                range
-                                    .map(|index| {
-                                        render_packet_row(
-                                            &rows[index],
-                                            index,
-                                            selected == Some(index),
-                                            theme,
-                                            view.clone(),
-                                        )
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_h(px(0.))
+                                .relative()
+                                .child(
+                                    uniform_list("packets", rows.len(), move |range, _window, cx| {
+                                        let theme = Theme::global(cx);
+                                        let view = view.clone();
+                                        range
+                                            .map(|index| {
+                                                render_packet_row(
+                                                    &rows[index],
+                                                    index,
+                                                    selected == Some(index),
+                                                    theme,
+                                                    view.clone(),
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
                                     })
-                                    .collect::<Vec<_>>()
-                            })
-                            .h_full(),
+                                    .track_scroll(&self.packet_scroll)
+                                    .h_full(),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .w(px(8.))
+                                        .child(
+                                            Scrollbar::vertical(&self.packet_scroll)
+                                                .mode(ScrollbarMode::Always)
+                                                .styles(|styles| {
+                                                    styles.thumb(|thumb| {
+                                                        thumb.bg(theme.colors.accent)
+                                                    })
+                                                }),
+                                        ),
+                                ),
                         )
                     }),
             )
@@ -1115,7 +1166,7 @@ impl WorkbenchView {
     fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::global(cx);
         let mut panel = div()
-            .w(px(if self.assistant_open { 340. } else { 420. }))
+            .w(px(self.detail_width))
             .h_full()
             .flex()
             .flex_col()
@@ -1688,7 +1739,7 @@ impl WorkbenchView {
             if message.role == "tool" {
                 let mut text = message.content.clone();
                 if text.len() > 1500 {
-                    text.truncate(1500);
+                    text = text.chars().take(1500).collect();
                     text.push_str("...");
                 }
                 list = list.child(
@@ -1838,9 +1889,18 @@ impl WorkbenchView {
         }
 
         let body = div()
+            .id("assistant-scroll-body")
             .flex_1()
             .min_h(px(0.))
+            .track_scroll(&self.assistant_scroll)
             .overflow_y_scrollbar()
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                let at_bottom = assistant_at_bottom(&this.assistant_scroll);
+                if this.assistant_follow != at_bottom {
+                    this.assistant_follow = at_bottom;
+                    cx.notify();
+                }
+            }))
             .child(list);
         let input = div()
             .p_2()
@@ -1905,6 +1965,10 @@ impl WorkbenchView {
                             })),
                     ),
             );
+
+        if self.assistant_follow {
+            self.assistant_scroll.scroll_to_bottom();
+        }
 
         div()
             .w(px(self.assistant_width))
@@ -2407,6 +2471,12 @@ fn sanitize_stream_bytes(data: &[u8]) -> String {
         .collect()
 }
 
+fn assistant_at_bottom(handle: &ScrollHandle) -> bool {
+    let offset = handle.offset().y.as_f32();
+    let max = handle.max_offset().y.as_f32();
+    max <= 1.0 || (offset + max).abs() <= 2.0
+}
+
 fn normalize_api_key(key: &str) -> String {
     let key = key.trim().trim_matches('"').trim();
     let key = key
@@ -2625,12 +2695,12 @@ fn render_packet_row(
         });
 
     element = element
-        .child(cell(format!("{}", row.frame_no), 64., true, theme, false))
-        .child(cell(time, 150., false, theme, true))
-        .child(cell(source, 170., false, theme, false))
-        .child(cell(destination, 170., false, theme, false))
-        .child(cell(protocol, 88., false, theme, true).text_color(protocol_color))
-        .child(cell(format!("{}", row.frame_len), 64., true, theme, false))
+        .child(cell(format!("{}", row.frame_no), 56., true, theme, false))
+        .child(cell(time, 120., false, theme, true))
+        .child(cell(source, 135., false, theme, false))
+        .child(cell(destination, 135., false, theme, false))
+        .child(cell(protocol, 70., false, theme, true).text_color(protocol_color))
+        .child(cell(format!("{}", row.frame_len), 56., true, theme, false))
         .child(
             div()
                 .flex_1()

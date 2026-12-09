@@ -432,7 +432,7 @@ impl CaptureManager {
     }
 
     fn cache_path(&self, source: &Path) -> PathBuf {
-        const CACHE_VERSION: &str = "sharkql-cache-v2";
+        const CACHE_VERSION: &str = "sharkql-cache-v4";
         let root = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)

@@ -134,15 +134,27 @@ impl McpTools {
     }
 
     fn capture_info(&self) -> Result<String> {
-        let count = self.capture.frame_count()?;
+        // Never block the assistant on the DuckDB writer lock during an
+        // import. The UI already reports importing progress separately.
+        let importing = self.capture.is_importing();
+        let count = if importing {
+            None
+        } else {
+            Some(self.capture.frame_count()?)
+        };
         Ok(serde_json::to_string_pretty(&json!({
             "path": self.capture.current_path().map(|path| path.display().to_string()),
             "frames": count,
-            "importing": self.capture.is_importing(),
+            "importing": importing,
         }))?)
     }
 
     fn capture_stats(&self) -> Result<String> {
+        if self.capture.is_importing() {
+            return Err(anyhow!(
+                "capture is still importing; statistics will be available when it finishes"
+            ));
+        }
         let stats = self.capture.stats()?;
         let protocols = stats
             .protocols

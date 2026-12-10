@@ -651,7 +651,16 @@ impl WorkbenchView {
         let history = self.assistant_messages.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { run_agent(&ai, tools, history) })
+                .background_spawn(async move {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_agent(&ai, tools, history)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "AI assistant panicked; conversation recovered"
+                        ))
+                    })
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.assistant_loading = false;

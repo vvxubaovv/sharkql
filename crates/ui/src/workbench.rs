@@ -11,10 +11,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 use sharkql_api::{
-    Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent, StreamProtocol,
+    Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent, PacketSort,
+    PacketSortColumn, StreamProtocol,
 };
 use sharkql_kernel::{Context as KernelContext, Plugin, PluginMeta};
-use sharkql_mcp::{McpStatus, McpTools};
+use sharkql_mcp::{ChannelUiController, McpStatus, McpTools, UiCommand};
 
 use crate::assistant::{run_agent, AiMessage, AssistantConfig};
 use crate::i18n::{I18n, Language};
@@ -65,6 +66,9 @@ pub struct WorkbenchView {
     total: u64,
     filtered: u64,
     query_ms: u64,
+    sort: Option<PacketSort>,
+    pending_filter: Option<String>,
+    pending_select_frame: Option<i64>,
     sql_preview: Option<String>,
     sql_copied: bool,
     selected: Option<usize>,
@@ -151,6 +155,11 @@ impl WorkbenchView {
             .ok()
             .map(|status| (*status).clone());
 
+        let (ui_tx, ui_rx) = async_channel::unbounded::<UiCommand>();
+        if let Some(tools) = &mcp_tools {
+            tools.set_ui_controller(std::sync::Arc::new(ChannelUiController::new(ui_tx)));
+        }
+
         apply_shark_theme(theme_mode, window, cx);
         let assistant_has_key = settings
             .load_api_key(&settings.config().ai.template)
@@ -169,6 +178,9 @@ impl WorkbenchView {
             total: 0,
             filtered: 0,
             query_ms: 0,
+            sort: None,
+            pending_filter: None,
+            pending_select_frame: None,
             sql_preview: None,
             sql_copied: false,
             selected: None,
@@ -210,6 +222,14 @@ impl WorkbenchView {
             settings_status: None,
         };
 
+        cx.spawn(async move |this, cx| {
+            while let Ok(command) = ui_rx.recv().await {
+                this.update(cx, |this, cx| this.handle_ui_command(command, cx))
+                    .ok();
+            }
+        })
+        .detach();
+
         // `sharkql <capture.pcapng>` opens the file directly. Useful for file
         // association and for headless-ish smoke testing of the UI.
         if let Some(path) = std::env::args().nth(1) {
@@ -239,6 +259,8 @@ impl WorkbenchView {
         self.import_frames = 0;
         self.import_bytes = 0;
         self.import_total_bytes = 0;
+        self.pending_filter = None;
+        self.pending_select_frame = None;
         self.rows = Rc::new(Vec::new());
         self.detail = None;
         self.exact = None;
@@ -304,6 +326,21 @@ impl WorkbenchView {
         cx.notify();
     }
 
+    fn toggle_sort(&mut self, column: PacketSortColumn, cx: &mut Context<Self>) {
+        log::info!("packet sort column={column:?}");
+        self.sort = Some(match self.sort {
+            Some(current) if current.column == column => PacketSort {
+                column,
+                descending: !current.descending,
+            },
+            _ => PacketSort {
+                column,
+                descending: false,
+            },
+        });
+        self.start_query(cx);
+    }
+
     fn start_query(&mut self, cx: &mut Context<Self>) {
         if self.importing {
             return;
@@ -315,10 +352,11 @@ impl WorkbenchView {
         }
         let query = self.filter_input.read(cx).value().to_string();
         let capture = self.capture.clone();
+        let sort = self.sort;
         let preview = self.capture.filter_sql(&query).ok();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { capture.query(&query, 0, 20_000) })
+                .background_spawn(async move { capture.query_sorted(&query, 0, 20_000, sort) })
                 .await;
             this.update(cx, |this, cx| {
                 match result {
@@ -337,6 +375,14 @@ impl WorkbenchView {
                         this.exact_error = None;
                         this.collapsed_exact.clear();
                         this.selected_exact = None;
+                        if let Some(target) = this.pending_select_frame.take() {
+                            if let Some(index) =
+                                this.rows.iter().position(|row| row.frame_no == target)
+                            {
+                                this.select(index, cx);
+                                this.packet_scroll.scroll_to_item(index, ScrollStrategy::Center);
+                            }
+                        }
                     }
                     Err(error) => {
                         this.error = Some(format!("{}: {error}", this.i18n.t("error.filter")));
@@ -355,6 +401,30 @@ impl WorkbenchView {
             state.set_value("", window, cx);
         });
         self.start_query(cx);
+    }
+
+    fn handle_ui_command(&mut self, command: UiCommand, cx: &mut Context<Self>) {
+        match command {
+            UiCommand::SelectFrame(frame_no) => self.locate_frame(frame_no, cx),
+            UiCommand::ApplyFilter(filter) => {
+                self.pending_select_frame = None;
+                self.pending_filter = Some(filter);
+                cx.notify();
+            }
+        }
+    }
+
+    fn locate_frame(&mut self, frame_no: i64, cx: &mut Context<Self>) {
+        if let Some(index) = self.rows.iter().position(|row| row.frame_no == frame_no) {
+            self.select(index, cx);
+            self.packet_scroll.scroll_to_item(index, ScrollStrategy::Center);
+            return;
+        }
+        // The frame may be hidden by the current display filter. Ask for a
+        // one-frame filter on the next render; the query handler selects it.
+        self.pending_select_frame = Some(frame_no);
+        self.pending_filter = Some(format!("frame.number == {frame_no}"));
+        cx.notify();
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -651,7 +721,16 @@ impl WorkbenchView {
         let history = self.assistant_messages.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { run_agent(&ai, tools, history) })
+                .background_spawn(async move {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_agent(&ai, tools, history)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "AI assistant panicked; conversation recovered"
+                        ))
+                    })
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.assistant_loading = false;
@@ -1060,8 +1139,52 @@ impl WorkbenchView {
             .into_any_element()
     }
 
+    fn sort_header_cell(
+        &self,
+        label: &'static str,
+        width: f32,
+        right: bool,
+        column: PacketSortColumn,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let indicator = match self.sort {
+            Some(sort) if sort.column == column => {
+                if sort.descending {
+                    " ↓"
+                } else {
+                    " ↑"
+                }
+            }
+            _ => "",
+        };
+        let hover_bg = Theme::global(cx).colors.list_hover;
+        let mut cell = div()
+            .id(("sort-header", column as usize))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .px_1()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .text_size(px(10.))
+            .hover(move |style| style.bg(hover_bg))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(column, cx)))
+            .child(format!("{label}{indicator}"));
+        if width > 0.0 {
+            cell = cell.w(px(width));
+        } else {
+            cell = cell.flex_1();
+        }
+        if right {
+            cell = cell.justify_end();
+        }
+        cell.into_any_element()
+    }
+
     fn render_packet_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::global(cx);
+        let theme = Theme::global(cx).clone();
         let rows = self.rows.clone();
         let view = cx.entity().downgrade();
         let selected = self.selected;
@@ -1085,12 +1208,48 @@ impl WorkbenchView {
                     .text_size(px(10.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.colors.muted_foreground)
-                    .child(header_cell(self.i18n.t("packets.no"), 56., true))
-                    .child(header_cell(self.i18n.t("packets.time"), 120., false))
-                    .child(header_cell(self.i18n.t("packets.source"), 135., false))
-                    .child(header_cell(self.i18n.t("packets.destination"), 135., false))
-                    .child(header_cell(self.i18n.t("packets.protocol"), 70., false))
-                    .child(header_cell(self.i18n.t("packets.length"), 56., true))
+                    .child(self.sort_header_cell(
+                        self.i18n.t("packets.no"),
+                        56.,
+                        true,
+                        PacketSortColumn::Frame,
+                        cx,
+                    ))
+                    .child(self.sort_header_cell(
+                        self.i18n.t("packets.time"),
+                        120.,
+                        false,
+                        PacketSortColumn::Time,
+                        cx,
+                    ))
+                    .child(self.sort_header_cell(
+                        self.i18n.t("packets.source"),
+                        135.,
+                        false,
+                        PacketSortColumn::Source,
+                        cx,
+                    ))
+                    .child(self.sort_header_cell(
+                        self.i18n.t("packets.destination"),
+                        135.,
+                        false,
+                        PacketSortColumn::Destination,
+                        cx,
+                    ))
+                    .child(self.sort_header_cell(
+                        self.i18n.t("packets.protocol"),
+                        70.,
+                        false,
+                        PacketSortColumn::Protocol,
+                        cx,
+                    ))
+                    .child(self.sort_header_cell(
+                        self.i18n.t("packets.length"),
+                        56.,
+                        true,
+                        PacketSortColumn::Length,
+                        cx,
+                    ))
                     .child(header_cell(self.i18n.t("packets.info"), 0., false)),
             )
             .child(
@@ -2444,7 +2603,12 @@ impl WorkbenchView {
 }
 
 impl Render for WorkbenchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(filter) = self.pending_filter.take() {
+            self.filter_input
+                .update(cx, |state, cx| state.set_value(filter, window, cx));
+            self.start_query(cx);
+        }
         match self.screen {
             Screen::Main => self.render_main(cx),
             Screen::Settings => self.render_settings(cx),

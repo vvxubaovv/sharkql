@@ -13,8 +13,8 @@ use duckdb::types::Value;
 use duckdb::{appender_params_from_iter, params_from_iter, Connection};
 use parking_lot::Mutex;
 use sharkql_api::{
-    CaptureStats, FollowChunk, FollowDirection, FollowStream, FrameDetail, FrameRow, ProtocolStat,
-    QueryResult, StreamProtocol,
+    CaptureStats, ConversationRow, FollowChunk, FollowDirection, FollowStream, FrameDetail,
+    FrameRow, PacketSort, PacketSortColumn, ProtocolStat, QueryResult, StreamProtocol,
 };
 
 use crate::filter::CompiledFilter;
@@ -159,11 +159,37 @@ impl Store {
         Ok(count.max(0) as u64)
     }
 
+    pub fn nearest_frame(&self, ts_epoch_ns: i64) -> Result<Option<i64>> {
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let mut statement = connection.prepare(
+            "SELECT frame_no FROM frames ORDER BY abs(ts_epoch_ns - ?) ASC LIMIT 1",
+        )?;
+        let mut rows = statement.query([ts_epoch_ns])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn query(
         &self,
         compiled: &CompiledFilter,
         offset: usize,
         limit: usize,
+    ) -> Result<QueryResult> {
+        self.query_sorted(compiled, offset, limit, None)
+    }
+
+    pub fn query_sorted(
+        &self,
+        compiled: &CompiledFilter,
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
     ) -> Result<QueryResult> {
         let started = Instant::now();
         let guard = self.connection.lock();
@@ -180,10 +206,25 @@ impl Store {
             |row| row.get(0),
         )?;
 
+        let sort_sql = match sort {
+            Some(sort) => {
+                let column = match sort.column {
+                    PacketSortColumn::Frame => "frame_no",
+                    PacketSortColumn::Time => "ts_epoch_ns",
+                    PacketSortColumn::Source => "COALESCE(ip_src_num, 0)",
+                    PacketSortColumn::Destination => "COALESCE(ip_dst_num, 0)",
+                    PacketSortColumn::Protocol => "COALESCE(top_protocol, '')",
+                    PacketSortColumn::Length => "frame_len",
+                };
+                let direction = if sort.descending { "DESC" } else { "ASC" };
+                format!("{column} {direction}, frame_no ASC")
+            }
+            None => "frame_no ASC".to_string(),
+        };
         let rows_sql = format!(
             "SELECT frame_no, ts_epoch_ns, ts_rel_ns, frame_len, cap_len, protocols, top_protocol, \
              ip_src, ip_dst, src_port, dst_port, info, tcp_stream, udp_stream \
-             FROM frames WHERE {} ORDER BY frame_no LIMIT ? OFFSET ?",
+             FROM frames WHERE {} ORDER BY {sort_sql} LIMIT ? OFFSET ?",
             compiled.sql
         );
         let mut params = compiled.params.clone();
@@ -223,6 +264,51 @@ impl Store {
             elapsed_ms: started.elapsed().as_millis() as u64,
             sql: rows_sql,
         })
+    }
+
+    pub fn conversations(
+        &self,
+        protocol: StreamProtocol,
+        limit: usize,
+    ) -> Result<Vec<ConversationRow>> {
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let (protocol_name, stream_column) = match protocol {
+            StreamProtocol::Tcp => ("tcp", "tcp_stream"),
+            StreamProtocol::Udp => ("udp", "udp_stream"),
+        };
+        let sql = format!(
+            "SELECT '{protocol_name}', {stream_column}, COALESCE(ip_src, ''), COALESCE(ip_dst, ''), \
+                    src_port, dst_port, count(*), COALESCE(sum(frame_len), 0), \
+                    COALESCE(min(ts_epoch_ns), 0), COALESCE(max(ts_epoch_ns), 0), \
+                    COALESCE(sum(CASE WHEN tcp_retransmission THEN 1 ELSE 0 END), 0), \
+                    COALESCE(sum(CASE WHEN tcp_flags IS NOT NULL AND (tcp_flags & 4) <> 0 THEN 1 ELSE 0 END), 0) \
+             FROM frames WHERE {stream_column} IS NOT NULL \
+             GROUP BY {stream_column}, ip_src, ip_dst, src_port, dst_port \
+             ORDER BY 8 DESC, 7 DESC LIMIT ?"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query([limit as i64])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(ConversationRow {
+                protocol: row.get(0)?,
+                stream_id: row.get(1)?,
+                src: row.get(2)?,
+                dst: row.get(3)?,
+                src_port: row.get(4).ok(),
+                dst_port: row.get(5).ok(),
+                packets: row.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+                bytes: row.get::<_, i64>(7).unwrap_or(0).max(0) as u64,
+                start_ts_ns: row.get::<_, i64>(8).unwrap_or(0),
+                end_ts_ns: row.get::<_, i64>(9).unwrap_or(0),
+                retransmissions: row.get::<_, i64>(10).unwrap_or(0).max(0) as u64,
+                resets: row.get::<_, i64>(11).unwrap_or(0).max(0) as u64,
+            });
+        }
+        Ok(result)
     }
 
     pub fn stats(&self) -> Result<CaptureStats> {

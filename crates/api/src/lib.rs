@@ -148,6 +148,38 @@ pub struct FollowStream {
     pub directions: Vec<FollowDirection>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketSortColumn {
+    Frame,
+    Time,
+    Source,
+    Destination,
+    Protocol,
+    Length,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketSort {
+    pub column: PacketSortColumn,
+    pub descending: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConversationRow {
+    pub protocol: String,
+    pub stream_id: i64,
+    pub src: String,
+    pub dst: String,
+    pub src_port: Option<u16>,
+    pub dst_port: Option<u16>,
+    pub packets: u64,
+    pub bytes: u64,
+    pub start_ts_ns: i64,
+    pub end_ts_ns: i64,
+    pub retransmissions: u64,
+    pub resets: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct QueryResult {
     pub rows: Vec<FrameRow>,
@@ -207,7 +239,19 @@ impl std::ops::Deref for Settings {
 pub trait CaptureApi: Send + Sync {
     fn open_file(&self, path: PathBuf, events: Sender<ImportEvent>) -> anyhow::Result<()>;
     fn query(&self, filter: &str, offset: usize, limit: usize) -> anyhow::Result<QueryResult>;
+    fn query_sorted(
+        &self,
+        filter: &str,
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+    ) -> anyhow::Result<QueryResult>;
     fn stats(&self) -> anyhow::Result<CaptureStats>;
+    fn conversations(
+        &self,
+        protocol: StreamProtocol,
+        limit: usize,
+    ) -> anyhow::Result<Vec<ConversationRow>>;
     fn filter_sql(&self, filter: &str) -> anyhow::Result<String>;
     fn detail(&self, frame_no: i64) -> anyhow::Result<FrameDetail>;
     fn exact_detail(&self, frame_no: i64) -> anyhow::Result<ExactDetail>;
@@ -217,6 +261,7 @@ pub trait CaptureApi: Send + Sync {
         stream_id: i64,
     ) -> anyhow::Result<FollowStream>;
     fn frame_count(&self) -> anyhow::Result<u64>;
+    fn nearest_frame(&self, ts_epoch_ns: i64) -> anyhow::Result<Option<i64>>;
     fn current_path(&self) -> Option<PathBuf>;
     fn is_importing(&self) -> bool;
     /// Re-detect tshark after settings change. `None` means auto-detect.

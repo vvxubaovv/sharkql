@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context as _, Result};
 use async_channel::Sender;
 use sharkql_api::{
-    CaptureStats, Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent,
-    QueryResult, Settings, StreamProtocol,
+    CaptureStats, Captures, ConversationRow, ExactDetail, FollowStream, FrameDetail, FrameRow,
+    ImportEvent, PacketSort, QueryResult, Settings, StreamProtocol,
 };
 use wait_timeout::ChildExt;
 
@@ -588,12 +588,34 @@ impl sharkql_api::CaptureApi for CaptureManager {
         self.store.query(&compiled, offset, limit)
     }
 
+    fn query_sorted(
+        &self,
+        filter: &str,
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+    ) -> Result<QueryResult> {
+        let compiled = self
+            .filter
+            .compile(filter)
+            .map_err(|error| anyhow!(error.to_string()))?;
+        self.store.query_sorted(&compiled, offset, limit, sort)
+    }
+
     fn detail(&self, frame_no: i64) -> Result<FrameDetail> {
         self.store.detail(frame_no)
     }
 
     fn stats(&self) -> Result<CaptureStats> {
         self.store.stats()
+    }
+
+    fn conversations(
+        &self,
+        protocol: StreamProtocol,
+        limit: usize,
+    ) -> Result<Vec<ConversationRow>> {
+        self.store.conversations(protocol, limit)
     }
 
     fn filter_sql(&self, filter: &str) -> Result<String> {
@@ -624,6 +646,10 @@ impl sharkql_api::CaptureApi for CaptureManager {
 
     fn frame_count(&self) -> Result<u64> {
         self.store.frame_count()
+    }
+
+    fn nearest_frame(&self, ts_epoch_ns: i64) -> Result<Option<i64>> {
+        self.store.nearest_frame(ts_epoch_ns)
     }
 
     fn current_path(&self) -> Option<PathBuf> {

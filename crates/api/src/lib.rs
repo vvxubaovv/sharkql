@@ -220,6 +220,7 @@ pub trait SettingsService: Send + Sync {
     fn language(&self) -> String;
     fn theme(&self) -> String;
     fn tshark_path(&self) -> Option<String>;
+    fn cache_dir(&self) -> Option<String>;
     fn ai_template(&self) -> String;
     fn ai_base_url(&self) -> String;
     fn ai_model(&self) -> String;
@@ -252,6 +253,8 @@ pub trait CaptureApi: Send + Sync {
         protocol: StreamProtocol,
         limit: usize,
     ) -> anyhow::Result<Vec<ConversationRow>>;
+    /// Run a read-only SQL query over the capture and return JSON text.
+    fn sql_query(&self, sql: &str, limit: usize) -> anyhow::Result<String>;
     fn filter_sql(&self, filter: &str) -> anyhow::Result<String>;
     fn detail(&self, frame_no: i64) -> anyhow::Result<FrameDetail>;
     fn exact_detail(&self, frame_no: i64) -> anyhow::Result<ExactDetail>;

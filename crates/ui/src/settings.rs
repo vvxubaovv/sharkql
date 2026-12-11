@@ -13,6 +13,8 @@ pub struct AiConfig {
     pub template: String,
     pub base_url: String,
     pub model: String,
+    /// Maximum model/tool rounds in one assistant turn.
+    pub max_tool_rounds: u32,
 }
 
 impl Default for AiConfig {
@@ -21,6 +23,7 @@ impl Default for AiConfig {
             template: "deepseek".into(),
             base_url: "https://api.deepseek.com/v1".into(),
             model: "deepseek-chat".into(),
+            max_tool_rounds: 64,
         }
     }
 }
@@ -31,6 +34,8 @@ pub struct AppConfig {
     pub language: String,
     pub theme: String,
     pub tshark_path: Option<String>,
+    /// Directory for parsed DuckDB capture caches. None = default location.
+    pub cache_dir: Option<String>,
     pub ai: AiConfig,
 }
 
@@ -40,6 +45,7 @@ impl Default for AppConfig {
             language: "zh-CN".into(),
             theme: "dark".into(),
             tshark_path: None,
+            cache_dir: None,
             ai: AiConfig::default(),
         }
     }
@@ -97,12 +103,26 @@ impl SettingsStore {
         self.save()
     }
 
-    pub fn set_ai(&self, template: &str, base_url: &str, model: &str) -> Result<()> {
+    pub fn set_cache_dir(&self, path: Option<String>) -> Result<()> {
+        self.config.lock().cache_dir = path
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty());
+        self.save()
+    }
+
+    pub fn set_ai(
+        &self,
+        template: &str,
+        base_url: &str,
+        model: &str,
+        max_tool_rounds: u32,
+    ) -> Result<()> {
         {
             let mut config = self.config.lock();
             config.ai.template = template.to_string();
             config.ai.base_url = base_url.to_string();
             config.ai.model = model.to_string();
+            config.ai.max_tool_rounds = max_tool_rounds.clamp(1, 256);
         }
         self.save()
     }
@@ -134,6 +154,10 @@ impl SettingsService for SettingsStore {
 
     fn tshark_path(&self) -> Option<String> {
         self.config.lock().tshark_path.clone()
+    }
+
+    fn cache_dir(&self) -> Option<String> {
+        self.config.lock().cache_dir.clone()
     }
 
     fn ai_template(&self) -> String {

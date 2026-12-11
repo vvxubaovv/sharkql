@@ -18,8 +18,8 @@ fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("tests/fixtures/http_dns.pcap"));
 
-    let settings = SettingsStore::load();
-    let settings = Settings(settings);
+    let settings_store = SettingsStore::load();
+    let settings = Settings(settings_store);
     let dissector = Arc::new(Dissector::locate(&settings));
     println!("tshark: {:?} {}", dissector.path(), dissector.version());
 
@@ -78,7 +78,7 @@ fn main() -> anyhow::Result<()> {
         detail.layers.first().map(|layer| layer.name.clone())
     );
 
-    let manager = CaptureManager::new(dissector, store, FilterService::new());
+    let manager = CaptureManager::new(dissector, store, FilterService::new(), settings);
     let exact = manager.exact_detail(4)?;
     println!(
         "exact frame 4: {} PDML items, raw={} bytes, first={:?}",

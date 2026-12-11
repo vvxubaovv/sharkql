@@ -44,23 +44,20 @@ impl AiMessage {
 
     fn to_wire(&self) -> Value {
         let mut value = json!({"role": self.role});
-        if self.role == "assistant" && self.content.is_empty() && self.tool_calls.is_some() {
-            value["content"] = Value::Null;
-        } else {
+        // Match the OpenAI schema accepted by xcord and most gateways: omit
+        // empty content and omit empty tool-call arrays. In particular do not
+        // send `content: null` or a non-standard `name` field.
+        if !self.content.is_empty() {
             value["content"] = json!(self.content);
         }
         if let Some(calls) = &self.tool_calls {
-            value["tool_calls"] = calls.clone();
+            if calls.as_array().is_some_and(|calls| !calls.is_empty()) {
+                value["tool_calls"] = calls.clone();
+            }
         }
         if let Some(id) = &self.tool_call_id {
             value["tool_call_id"] = json!(id);
         }
-        if let Some(reasoning) = &self.reasoning_content {
-            value["reasoning_content"] = json!(reasoning);
-        }
-        // OpenAI's tool-message schema does not include a `name` field; some
-        // OpenAI-compatible providers (notably GLM) reject it with HTTP 400.
-        // Keep `name` in the internal message for the UI, never on the wire.
         value
     }
 }
@@ -69,6 +66,7 @@ pub struct AssistantConfig {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    pub max_tool_rounds: usize,
 }
 
 /// Run the model/tool loop. Returns the full conversation including tool results.
@@ -97,7 +95,8 @@ pub fn run_agent(
              the SharkQL UI: use packet_locate to select a frame by frame_no, ISO 8601 time, \
              or HH:MM:SS time of day; use apply_display_filter to apply a display filter and \
              show matching packets. For a time-only request use packet_locate, not a \
-             frame.time filter. \
+             frame.time filter. Use sql_query for custom read-only SELECT/WITH analysis \
+             over the `frames` table; it returns at most 200 rows. \
              Be concise. Reply in the user's language.",
         ),
     );
@@ -120,28 +119,40 @@ pub fn run_agent(
     });
 
     let endpoint = chat_endpoint(&config.base_url);
-    const MAX_TOOL_ROUNDS: usize = 8;
+    let max_tool_rounds = config.max_tool_rounds.clamp(1, 256);
     let mut rounds = 0;
     loop {
         rounds += 1;
-        if rounds > MAX_TOOL_ROUNDS {
+        if rounds > max_tool_rounds {
             return Err(anyhow!("assistant exceeded the tool-call round limit"));
         }
         let mut body = json!({
             "model": config.model,
             "messages": messages.iter().map(AiMessage::to_wire).collect::<Vec<_>>(),
             "temperature": 0.2,
-            "stream": false,
+            "stream": true,
         });
         // On the final allowed request, omit tools so the model must produce
         // a text answer instead of starting another tool round.
-        if rounds < MAX_TOOL_ROUNDS {
+        if rounds < max_tool_rounds {
             if let Some(schemas) = &tool_schemas {
                 if !schemas.is_empty() {
                     body["tools"] = json!(schemas);
                     body["tool_choice"] = json!("auto");
                 }
             }
+        } else if let Some(system) = body["messages"]
+            .as_array_mut()
+            .and_then(|messages| messages.first_mut())
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
+        {
+            let current = system
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            system["content"] = json!(format!(
+                "{current}\n\nTool budget is exhausted. Do not call tools. Give the best final answer using the tool results above; state explicitly what is still unknown."
+            ));
         }
 
         // Keep 4xx/5xx responses readable: DeepSeek returns a JSON error body
@@ -150,12 +161,13 @@ pub fn run_agent(
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(180)))
                 .build(),
         );
         let mut request = agent
             .post(&endpoint)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
+            .header("Accept", "application/json, text/event-stream")
             .header("User-Agent", "SharkQL/0.1");
         if let Some(key) = config
             .api_key
@@ -173,7 +185,15 @@ pub fn run_agent(
             .map_err(|error| anyhow!("POST {endpoint}: {error}"))?;
         let mut response = response;
         let status = response.status();
-        log::info!("AI HTTP round {rounds}: status {status}");
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        log::info!(
+            "AI HTTP round {rounds}: status {status}, content-type {content_type}"
+        );
         let text = response
             .body_mut()
             .read_to_string()
@@ -188,46 +208,36 @@ pub fn run_agent(
                 status.as_u16()
             ));
         }
-        let value: Value = serde_json::from_str(&text).with_context(|| {
-            format!(
-                "parse AI response: {}",
-                text.chars().take(500).collect::<String>()
-            )
-        })?;
-        let message = value
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("message"))
-            .ok_or_else(|| anyhow!("AI response has no choices[0].message"))?;
-
-        let content = message
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let raw_tool_calls = message
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .filter(|calls| !calls.is_empty())
-            .cloned();
+        let parsed = parse_response_body(&text, &content_type)?;
+        let content = parsed.content;
+        let raw_tool_calls = if parsed.tool_calls.is_empty() {
+            None
+        } else {
+            Some(parsed.tool_calls)
+        };
         let normalized_calls =
             raw_tool_calls.map(|calls| normalize_tool_calls(&calls, rounds));
-        let reasoning_content = message
-            .get("reasoning_content")
-            .or_else(|| message.get("reasoning"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        log::info!(
+            "AI round {rounds}: content_chars={}, tool_calls={}",
+            content.chars().count(),
+            normalized_calls.as_ref().map_or(0, Vec::len)
+        );
+        let reasoning_content = parsed.reasoning_content;
         messages.push(AiMessage {
             role: "assistant".into(),
             content: content.clone(),
             tool_calls: normalized_calls.as_ref().map(|calls| json!(calls)),
             tool_call_id: None,
             name: None,
-            reasoning_content: reasoning_content.clone(),
+            reasoning_content,
         });
 
         let Some(calls) = normalized_calls else {
+            if content.trim().is_empty() {
+                return Err(anyhow!(
+                    "AI provider returned an empty response (no content and no tool calls)"
+                ));
+            }
             return Ok(messages);
         };
         let Some(tools) = &tools else {
@@ -312,6 +322,146 @@ pub fn run_agent(
     }
 }
 
+struct ParsedResponse {
+    content: String,
+    tool_calls: Vec<Value>,
+    reasoning_content: Option<String>,
+}
+
+fn parse_response_body(text: &str, content_type: &str) -> Result<ParsedResponse> {
+    let trimmed = text.trim();
+    if content_type.contains("event-stream") || trimmed.starts_with("data:") {
+        return parse_sse_response(trimmed);
+    }
+    let value: Value = serde_json::from_str(trimmed).with_context(|| {
+        format!(
+            "parse AI response: {}",
+            trimmed.chars().take(500).collect::<String>()
+        )
+    })?;
+    if let Some(error) = value.get("error") {
+        return Err(anyhow!("AI provider error: {error}"));
+    }
+    let message = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .ok_or_else(|| anyhow!("AI response has no choices[0].message"))?;
+    Ok(ParsedResponse {
+        content: message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        tool_calls: message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        reasoning_content: message
+            .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn parse_sse_response(text: &str) -> Result<ParsedResponse> {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut calls: Vec<Value> = Vec::new();
+    let mut saw_event = false;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let value: Value = serde_json::from_str(data)
+            .with_context(|| format!("parse SSE event: {}", data.chars().take(300).collect::<String>()))?;
+        saw_event = true;
+        if let Some(error) = value.get("error") {
+            return Err(anyhow!("AI provider stream error: {error}"));
+        }
+        let Some(choice) = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+        else {
+            continue;
+        };
+        let delta = choice.get("delta").or_else(|| choice.get("message"));
+        let Some(delta) = delta else {
+            continue;
+        };
+        if let Some(part) = delta.get("content").and_then(Value::as_str) {
+            content.push_str(part);
+        }
+        if let Some(part) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+        {
+            reasoning.push_str(part);
+        }
+        if let Some(raw_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            merge_stream_tool_calls(&mut calls, raw_calls);
+        }
+    }
+    if !saw_event {
+        return Err(anyhow!("AI stream returned no SSE data events"));
+    }
+    Ok(ParsedResponse {
+        content,
+        tool_calls: calls,
+        reasoning_content: if reasoning.is_empty() {
+            None
+        } else {
+            Some(reasoning)
+        },
+    })
+}
+
+fn merge_stream_tool_calls(calls: &mut Vec<Value>, incoming: &[Value]) {
+    for (fallback_index, call) in incoming.iter().enumerate() {
+        let index = call
+            .get("index")
+            .and_then(Value::as_u64)
+            .unwrap_or(fallback_index as u64) as usize;
+        while calls.len() <= index {
+            calls.push(json!({
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""}
+            }));
+        }
+        let slot = &mut calls[index];
+        if let Some(id) = call.get("id").and_then(Value::as_str) {
+            if !id.is_empty() {
+                slot["id"] = json!(id);
+            }
+        }
+        let Some(function) = call.get("function") else {
+            continue;
+        };
+        if let Some(name) = function.get("name").and_then(Value::as_str) {
+            if !name.is_empty() {
+                slot["function"]["name"] = json!(name);
+            }
+        }
+        if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+            let existing = slot["function"]["arguments"]
+                .as_str()
+                .unwrap_or_default();
+            slot["function"]["arguments"] = json!(format!("{existing}{arguments}"));
+        }
+    }
+}
+
 /// Normalize provider-specific tool calls to the OpenAI wire shape. GLM (and
 /// some gateways) omit `id`, use `index`, or return arguments as an object;
 /// echoing those back verbatim can make the follow-up request fail.
@@ -377,6 +527,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_streaming_tool_calls() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"checking\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"capture_info\",\"arguments\":\"{\\\"x\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":1}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let parsed = parse_response_body(body, "text/event-stream").unwrap();
+        assert_eq!(parsed.content, "checking");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0]["id"], "call_a");
+        assert_eq!(parsed.tool_calls[0]["function"]["name"], "capture_info");
+        assert_eq!(parsed.tool_calls[0]["function"]["arguments"], "{\"x\":1}");
+    }
+
+    #[test]
     fn assistant_tool_call_wire_keeps_reasoning_and_drops_tool_name() {
         let assistant = AiMessage {
             role: "assistant".into(),
@@ -391,8 +557,8 @@ mod tests {
             reasoning_content: Some("thinking".into()),
         };
         let wire = assistant.to_wire();
-        assert!(wire["content"].is_null());
-        assert_eq!(wire["reasoning_content"], "thinking");
+        assert!(wire.get("content").is_none());
+        assert!(wire.get("reasoning_content").is_none());
 
         let tool = AiMessage {
             role: "tool".into(),

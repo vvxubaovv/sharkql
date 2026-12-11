@@ -131,6 +131,20 @@ impl McpTools {
                 }),
             },
             ToolDef {
+                name: "sql_query",
+                description:
+                    "Run a read-only SQL SELECT/WITH query over the `frames` table (DuckDB syntax). Use for custom aggregation and correlation; rows are capped.",
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "sql": {"type": "string", "description": "Read-only SELECT/WITH SQL, no semicolon"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
+                    },
+                    "required": ["sql"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
                 name: "packet_locate",
                 description:
                     "Select and display a frame in the SharkQL UI by frame number, ISO 8601 time, or time of day (HH:MM:SS). Returns the selected frame summary.",
@@ -276,6 +290,7 @@ impl McpTools {
             "capture_stats" => self.capture_stats(),
             "conversation_list" => self.conversation_list(args),
             "problem_summary" => self.problem_summary(args),
+            "sql_query" => self.sql_query(args),
             "packet_locate" => self.packet_locate(args),
             "apply_display_filter" => self.apply_display_filter(args),
             "packet_query" => self.packet_query(args),
@@ -283,7 +298,7 @@ impl McpTools {
             "stream_follow" => self.stream_follow(args),
             "filter_check" => self.filter_check(args),
             other => Err(anyhow!(
-                "unknown tool `{other}`; available tools: capture_info, capture_stats, packet_locate, apply_display_filter, packet_query, packet_get, stream_follow, filter_check"
+                "unknown tool `{other}`; available tools: capture_info, capture_stats, conversation_list, problem_summary, sql_query, packet_locate, apply_display_filter, packet_query, packet_get, stream_follow, filter_check"
             )),
         }
     }
@@ -361,6 +376,24 @@ impl McpTools {
             "bytes": stats.bytes,
             "protocols": protocols,
         }))?)
+    }
+
+    fn sql_query(&self, args: &Value) -> Result<String> {
+        let sql = self.required_string(args, "sql_query", "sql")?.trim();
+        if sql.is_empty() {
+            return Err(anyhow!(
+                "`sql` for `sql_query` must not be empty; example: SELECT frame_no, info FROM frames LIMIT 20"
+            ));
+        }
+        let limit = self
+            .optional_i64(args, "sql_query", "limit")?
+            .unwrap_or(50);
+        if !(1..=200).contains(&limit) {
+            return Err(anyhow!(
+                "`limit` for `sql_query` must be between 1 and 200 (got {limit})"
+            ));
+        }
+        self.capture.sql_query(sql, limit as usize)
     }
 
     fn conversation_list(&self, args: &Value) -> Result<String> {

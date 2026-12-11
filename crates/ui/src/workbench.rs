@@ -60,8 +60,10 @@ pub struct WorkbenchView {
     filter_input: Entity<InputState>,
     ai_base_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
+    ai_rounds_input: Entity<InputState>,
     ai_key_input: Entity<InputState>,
     tshark_input: Entity<InputState>,
+    cache_dir_display: String,
     rows: Rc<Vec<FrameRow>>,
     total: u64,
     filtered: u64,
@@ -135,6 +137,9 @@ impl WorkbenchView {
             cx.new(|cx| InputState::new(window, cx).default_value(config.ai.base_url.clone()));
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).default_value(config.ai.model.clone()));
+        let ai_rounds_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(config.ai.max_tool_rounds.to_string())
+        });
         let ai_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -144,6 +149,11 @@ impl WorkbenchView {
             InputState::new(window, cx)
                 .default_value(config.tshark_path.clone().unwrap_or_default())
         });
+        let cache_dir_display = config
+            .cache_dir
+            .clone()
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or_else(default_cache_dir);
         let assistant_input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder(i18n.t("assistant.placeholder")));
         let mcp_tools = ctx
@@ -172,8 +182,10 @@ impl WorkbenchView {
             filter_input,
             ai_base_input,
             ai_model_input,
+            ai_rounds_input,
             ai_key_input,
             tshark_input,
+            cache_dir_display,
             rows: Rc::new(Vec::new()),
             total: 0,
             filtered: 0,
@@ -716,6 +728,7 @@ impl WorkbenchView {
             base_url: config.ai.base_url,
             model: config.ai.model,
             api_key,
+            max_tool_rounds: config.ai.max_tool_rounds as usize,
         };
         let tools = self.mcp_tools.clone();
         let history = self.assistant_messages.clone();
@@ -749,6 +762,14 @@ impl WorkbenchView {
             .ok();
         })
         .detach();
+        // The first scroll flag is applied during layout. Defer one more
+        // request so the newly appended user message is laid out before the
+        // viewport jumps to the latest message.
+        cx.defer_in(window, |this, _window, cx| {
+            this.assistant_follow = true;
+            this.assistant_scroll.scroll_to_bottom();
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -816,6 +837,14 @@ impl WorkbenchView {
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let base = self.ai_base_input.read(cx).value().to_string();
         let model = self.ai_model_input.read(cx).value().to_string();
+        let max_tool_rounds = self
+            .ai_rounds_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(64)
+            .clamp(1, 256);
         let key = self.ai_key_input.read(cx).value().to_string();
         let tshark = self.tshark_input.read(cx).value().to_string();
         let tshark = if tshark.trim().is_empty() {
@@ -825,7 +854,10 @@ impl WorkbenchView {
         };
 
         let mut errors = Vec::new();
-        if let Err(error) = self.settings.set_ai(&self.ai_template, &base, &model) {
+        if let Err(error) =
+            self.settings
+                .set_ai(&self.ai_template, &base, &model, max_tool_rounds)
+        {
             errors.push(error.to_string());
         }
         if let Err(error) = self.settings.set_tshark_path(tshark.clone()) {
@@ -2410,6 +2442,80 @@ impl WorkbenchView {
                                     .text_color(colors.muted_foreground)
                                     .child(self.i18n.t("settings.tshark_hint")),
                             )
+                            .child(row(
+                                self.i18n.t("settings.cache_dir").to_string(),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(10.))
+                                            .child(self.cache_dir_display.clone()),
+                                    )
+                                    .child(
+                                        Button::new("choose-cache-dir")
+                                            .outline()
+                                            .label(self.i18n.t("action.choose_folder"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                if let Some(path) = rfd::FileDialog::new()
+                                                    .set_directory(this.cache_dir_display.clone())
+                                                    .pick_folder()
+                                                {
+                                                    let path = path.display().to_string();
+                                                    match this.settings.set_cache_dir(Some(path.clone())) {
+                                                        Ok(()) => {
+                                                            this.cache_dir_display = path;
+                                                            this.settings_status = Some(
+                                                                this.i18n
+                                                                    .t("settings.cache_dir_saved")
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                        Err(error) => {
+                                                            this.settings_status =
+                                                                Some(error.to_string());
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("default-cache-dir")
+                                            .outline()
+                                            .label(self.i18n.t("action.default"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                match this.settings.set_cache_dir(None) {
+                                                    Ok(()) => {
+                                                        this.cache_dir_display =
+                                                            default_cache_dir();
+                                                        this.settings_status = Some(
+                                                            this.i18n
+                                                                .t("settings.cache_dir_saved")
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                    Err(error) => {
+                                                        this.settings_status =
+                                                            Some(error.to_string());
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted_foreground)
+                                    .child(self.i18n.t("settings.cache_dir_hint")),
+                            )
                             .child(div().h(px(1.)).bg(colors.border).my_2())
                             .child(
                                 div()
@@ -2464,6 +2570,25 @@ impl WorkbenchView {
                             .child(row(
                                 self.i18n.t("settings.model").to_string(),
                                 Input::new(&self.ai_model_input).w_full().into_any_element(),
+                            ))
+                            .child(row(
+                                self.i18n.t("settings.max_tool_rounds").to_string(),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(100.))
+                                            .child(Input::new(&self.ai_rounds_input).w_full()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(colors.muted_foreground)
+                                            .child(self.i18n.t("settings.max_tool_rounds_hint")),
+                                    )
+                                    .into_any_element(),
                             ))
                             .child(row(
                                 self.i18n.t("settings.api_key").to_string(),
@@ -2639,6 +2764,16 @@ fn assistant_at_bottom(handle: &ScrollHandle) -> bool {
     let offset = handle.offset().y.as_f32();
     let max = handle.max_offset().y.as_f32();
     max <= 1.0 || (offset + max).abs() <= 2.0
+}
+
+fn default_cache_dir() -> String {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SharkQL")
+        .join("captures")
+        .display()
+        .to_string()
 }
 
 fn normalize_api_key(key: &str) -> String {

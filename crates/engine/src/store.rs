@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
 use duckdb::types::Value;
+use serde_json::{json, Value as JsonValue};
 use duckdb::{appender_params_from_iter, params_from_iter, Connection};
 use parking_lot::Mutex;
 use sharkql_api::{
@@ -311,6 +312,52 @@ impl Store {
         Ok(result)
     }
 
+    pub fn sql_query(&self, sql: &str, limit: usize) -> Result<String> {
+        validate_readonly_sql(sql)?;
+        if limit == 0 {
+            return Err(anyhow!("SQL row limit must be positive"));
+        }
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let wrapped = format!(
+            "SELECT * FROM ({sql}) AS sharkql_query LIMIT {}",
+            limit.saturating_add(1)
+        );
+        let mut statement = connection.prepare(&wrapped)?;
+        let column_count = statement.column_count();
+        let mut rows = statement.query([])?;
+        let mut raw_rows: Vec<Vec<duckdb::types::Value>> = Vec::new();
+        let mut truncated = false;
+        while let Some(row) = rows.next()? {
+            if raw_rows.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let mut values = Vec::with_capacity(column_count);
+            for index in 0..column_count {
+                values.push(row.get(index)?);
+            }
+            raw_rows.push(values);
+        }
+        drop(rows);
+        let columns = (0..statement.column_count())
+            .filter_map(|index| statement.column_name(index).ok())
+            .collect::<Vec<_>>();
+        let result = raw_rows
+            .into_iter()
+            .map(|values| JsonValue::Array(values.into_iter().map(duck_value_to_json).collect()))
+            .collect::<Vec<_>>();
+        Ok(serde_json::to_string_pretty(&json!({
+            "columns": columns,
+            "rows": result,
+            "returned": result.len(),
+            "limit": limit,
+            "truncated": truncated,
+        }))?)
+    }
+
     pub fn stats(&self) -> Result<CaptureStats> {
         let guard = self.connection.lock();
         let connection = guard
@@ -532,6 +579,151 @@ fn row_values(row: &FrameRow) -> Vec<Value> {
     ]
 }
 
+fn validate_readonly_sql(sql: &str) -> Result<()> {
+    let cleaned = strip_sql_literals(sql)?;
+    if cleaned.trim().is_empty() {
+        return Err(anyhow!("SQL query must not be empty"));
+    }
+    if cleaned.contains(';') {
+        return Err(anyhow!(
+            "only one read-only SQL statement is allowed; remove semicolons"
+        ));
+    }
+    let upper = cleaned.to_ascii_uppercase();
+    let first = upper.trim_start();
+    if !(first.starts_with("SELECT") || first.starts_with("WITH")) {
+        return Err(anyhow!(
+            "only SELECT or WITH queries are allowed; for example: SELECT frame_no, info FROM frames LIMIT 20"
+        ));
+    }
+    for function in ["READ_CSV", "READ_PARQUET", "READ_JSON", "GLOB", "HTTPFS"] {
+        if upper.contains(function) {
+            return Err(anyhow!(
+                "read-only SQL rejected external file function `{function}`"
+            ));
+        }
+    }
+    for keyword in [
+        "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE", "ATTACH",
+        "DETACH", "COPY", "EXPORT", "IMPORT", "INSTALL", "LOAD", "PRAGMA", "CALL", "SET",
+        "RESET", "VACUUM", "CHECKPOINT", "GRANT", "REVOKE", "MERGE", "EXECUTE", "READ_CSV",
+        "READ_PARQUET", "READ_JSON", "GLOB", "HTTPFS",
+    ] {
+        if contains_sql_word(&upper, keyword) {
+            return Err(anyhow!(
+                "read-only SQL rejected `{keyword}`; only queries over the `frames` table are allowed"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn contains_sql_word(text: &str, word: &str) -> bool {
+    let mut start = 0;
+    while let Some(position) = text[start..].find(word) {
+        let index = start + position;
+        let before = text[..index].chars().next_back();
+        let after = text[index + word.len()..].chars().next();
+        let boundary = |character: Option<char>| {
+            character
+                .map(|character| !character.is_ascii_alphanumeric() && character != '_')
+                .unwrap_or(true)
+        };
+        if boundary(before) && boundary(after) {
+            return true;
+        }
+        start = index + word.len();
+    }
+    false
+}
+
+fn strip_sql_literals(sql: &str) -> Result<String> {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(character) = chars.next() {
+        if let Some(active) = quote {
+            if character == active {
+                if chars.peek() == Some(&active) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => {
+                quote = Some(character);
+                out.push(' ');
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut previous = '\0';
+                for next in chars.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    previous = next;
+                }
+                out.push(' ');
+            }
+            _ => out.push(character),
+        }
+    }
+    if quote.is_some() {
+        return Err(anyhow!("SQL contains an unterminated string or identifier"));
+    }
+    Ok(out)
+}
+
+fn duck_value_to_json(value: duckdb::types::Value) -> JsonValue {
+    use duckdb::types::Value as DuckValue;
+    match value {
+        DuckValue::Null => JsonValue::Null,
+        DuckValue::Boolean(value) => json!(value),
+        DuckValue::TinyInt(value) => json!(value),
+        DuckValue::SmallInt(value) => json!(value),
+        DuckValue::Int(value) => json!(value),
+        DuckValue::BigInt(value) => json!(value),
+        DuckValue::HugeInt(value) => json!(value.to_string()),
+        DuckValue::UHugeInt(value) => json!(value.to_string()),
+        DuckValue::UTinyInt(value) => json!(value),
+        DuckValue::USmallInt(value) => json!(value),
+        DuckValue::UInt(value) => json!(value),
+        DuckValue::UBigInt(value) => json!(value),
+        DuckValue::Float(value) => json!(value),
+        DuckValue::Double(value) => json!(value),
+        DuckValue::Decimal(value) => json!(format!("{value:?}")),
+        DuckValue::Timestamp(unit, value) => json!(format!("{unit:?}:{value}")),
+        DuckValue::Text(value) => json!(value.chars().take(2_000).collect::<String>()),
+        DuckValue::Blob(value) => {
+            let mut text = String::with_capacity(value.len() * 2);
+            for byte in value.iter().take(1_000) {
+                text.push_str(&format!("{byte:02x}"));
+            }
+            if value.len() > 1_000 {
+                text.push_str("...");
+            }
+            json!(text)
+        }
+        DuckValue::Enum(value) => json!(value),
+        DuckValue::List(values) | DuckValue::Array(values) => {
+            JsonValue::Array(values.into_iter().map(duck_value_to_json).collect())
+        }
+        other => json!(format!("{other:?}").chars().take(2_000).collect::<String>()),
+    }
+}
+
 fn unwrap_seq(seq: u32, reference: i64) -> i64 {
     let base = reference & !0xFFFF_FFFF_i64;
     let mut candidate = base | i64::from(seq);
@@ -619,6 +811,17 @@ fn reassemble_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_read_only_sql() {
+        assert!(validate_readonly_sql("SELECT frame_no, info FROM frames LIMIT 5").is_ok());
+        assert!(validate_readonly_sql("WITH x AS (SELECT * FROM frames) SELECT count(*) FROM x").is_ok());
+        assert!(validate_readonly_sql("SELECT info FROM frames WHERE info LIKE '%delete%'").is_ok());
+        assert!(validate_readonly_sql("DELETE FROM frames").is_err());
+        assert!(validate_readonly_sql("SELECT * FROM frames; DROP TABLE frames").is_err());
+        assert!(validate_readonly_sql("SELECT * FROM read_csv_auto('x.csv')").is_err());
+        assert!(validate_readonly_sql("PRAGMA database_list").is_err());
+    }
 
     #[test]
     fn reassembles_out_of_order_and_deduplicates() {

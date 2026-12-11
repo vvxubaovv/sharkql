@@ -412,6 +412,7 @@ pub struct CaptureManager {
     dissector: parking_lot::RwLock<Arc<Dissector>>,
     store: Arc<Store>,
     filter: Arc<FilterService>,
+    settings: Settings,
     current: parking_lot::Mutex<Option<PathBuf>>,
     importing: Arc<AtomicBool>,
 }
@@ -421,11 +422,13 @@ impl CaptureManager {
         dissector: Arc<Dissector>,
         store: Arc<Store>,
         filter: Arc<FilterService>,
+        settings: Settings,
     ) -> Arc<Self> {
         Arc::new(Self {
             dissector: parking_lot::RwLock::new(dissector),
             store,
             filter,
+            settings,
             current: parking_lot::Mutex::new(None),
             importing: Arc::new(AtomicBool::new(false)),
         })
@@ -433,11 +436,18 @@ impl CaptureManager {
 
     fn cache_path(&self, source: &Path) -> PathBuf {
         const CACHE_VERSION: &str = "sharkql-cache-v4";
-        let root = std::env::var_os("LOCALAPPDATA")
+        let root = self
+            .settings
+            .cache_dir()
+            .filter(|path| !path.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("SharkQL")
-            .join("captures");
+            .unwrap_or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("SharkQL")
+                    .join("captures")
+            });
         let canonical = source
             .canonicalize()
             .unwrap_or_else(|_| source.to_path_buf());
@@ -618,6 +628,10 @@ impl sharkql_api::CaptureApi for CaptureManager {
         self.store.conversations(protocol, limit)
     }
 
+    fn sql_query(&self, sql: &str, limit: usize) -> Result<String> {
+        self.store.sql_query(sql, limit)
+    }
+
     fn filter_sql(&self, filter: &str) -> Result<String> {
         let compiled = self
             .filter
@@ -771,7 +785,8 @@ impl sharkql_kernel::Plugin for CapturePlugin {
         let dissector = (*ctx.require::<Arc<Dissector>>("dissector")?).clone();
         let store = (*ctx.require::<Arc<Store>>("store")?).clone();
         let filter = (*ctx.require::<Arc<FilterService>>("filter")?).clone();
-        let manager = CaptureManager::new(dissector, store, filter);
+        let settings = (*ctx.require::<Settings>(sharkql_api::services::SETTINGS)?).clone();
+        let manager = CaptureManager::new(dissector, store, filter, settings);
         ctx.provide(sharkql_api::services::CAPTURES, Captures(manager))?;
         Ok(())
     }

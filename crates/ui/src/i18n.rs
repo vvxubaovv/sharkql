@@ -258,6 +258,20 @@ impl I18n {
             (Language::EnUs, "settings.light") => "Light",
             (Language::ZhCn, "settings.tshark") => "tshark 路径",
             (Language::EnUs, "settings.tshark") => "tshark path",
+            (Language::ZhCn, "settings.cache_dir") => "包缓存目录",
+            (Language::EnUs, "settings.cache_dir") => "Capture cache folder",
+            (Language::ZhCn, "settings.cache_dir_hint") => {
+                "通过系统文件夹选择器选择；默认使用 %LOCALAPPDATA%\\SharkQL\\captures。修改后只影响之后打开的抓包。"
+            }
+            (Language::EnUs, "settings.cache_dir_hint") => {
+                "Choose with the system folder picker. Default: %LOCALAPPDATA%\\SharkQL\\captures. Applies to captures opened afterwards."
+            }
+            (Language::ZhCn, "settings.cache_dir_saved") => "缓存目录已保存",
+            (Language::EnUs, "settings.cache_dir_saved") => "Cache folder saved",
+            (Language::ZhCn, "action.choose_folder") => "选择目录",
+            (Language::EnUs, "action.choose_folder") => "Choose folder",
+            (Language::ZhCn, "action.default") => "默认",
+            (Language::EnUs, "action.default") => "Default",
             (Language::ZhCn, "settings.tshark_hint") => {
                 "留空则自动检测 Wireshark 安装位置。SharkQL 不捆绑 tshark。"
             }
@@ -272,6 +286,10 @@ impl I18n {
             (Language::EnUs, "settings.base_url") => "Base URL",
             (Language::ZhCn, "settings.model") => "模型",
             (Language::EnUs, "settings.model") => "Model",
+            (Language::ZhCn, "settings.max_tool_rounds") => "AI 工具轮数",
+            (Language::EnUs, "settings.max_tool_rounds") => "AI tool rounds",
+            (Language::ZhCn, "settings.max_tool_rounds_hint") => "默认 64，范围 1-256",
+            (Language::EnUs, "settings.max_tool_rounds_hint") => "Default 64, range 1-256",
             (Language::ZhCn, "settings.api_key") => "API Key",
             (Language::EnUs, "settings.api_key") => "API Key",
             (Language::ZhCn, "settings.api_key_hint") => {

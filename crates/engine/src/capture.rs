@@ -96,6 +96,54 @@ impl Dissector {
         self.error.as_deref()
     }
 
+    /// Run tshark's EK output for a one-frame pcap and return its layers tree.
+    pub fn ek_layers(&self, pcap: &Path) -> Result<serde_json::Value> {
+        let tshark = self.path.as_deref().ok_or_else(|| {
+            anyhow!(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "tshark missing".into()))
+        })?;
+        let mut command = Command::new(tshark);
+        command
+            .arg("-n")
+            .arg("-r")
+            .arg(pcap)
+            .arg("-T")
+            .arg("ek")
+            .arg("-x")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("TZ", "UTC")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let output = command
+            .output()
+            .with_context(|| format!("run {} -T ek for detail", tshark.display()))?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "tshark detail failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or("no diagnostics")
+            ));
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if !line.contains("\"layers\"") {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(layers) = value.get("layers") {
+                    return Ok(layers.clone());
+                }
+            }
+        }
+        Err(anyhow!("tshark detail returned no layers"))
+    }
+
     /// Run tshark's PDML output for a one-frame pcap.
     pub fn pdml(&self, pcap: &Path) -> Result<String> {
         let tshark = self.path.as_deref().ok_or_else(|| {
@@ -202,7 +250,7 @@ impl Dissector {
             .arg("-B")
             .arg("64")
             .arg("-o")
-            .arg("tcp.desegment_tcp_streams:TRUE")
+            .arg("tcp.desegment_tcp_streams:FALSE")
             .arg("-o")
             .arg("ip.defragment:TRUE")
             .arg("-o")
@@ -381,6 +429,11 @@ impl Dissector {
             ));
         }
 
+        log::info!(
+            "import finished: {total} frames in {} ms ({})",
+            started.elapsed().as_millis(),
+            path.display()
+        );
         let _ = events.try_send(ImportEvent::Finished {
             frames: total,
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -435,7 +488,7 @@ impl CaptureManager {
     }
 
     fn cache_path(&self, source: &Path) -> PathBuf {
-        const CACHE_VERSION: &str = "sharkql-cache-v4";
+        const CACHE_VERSION: &str = "sharkql-cache-v7";
         let root = self
             .settings
             .cache_dir()
@@ -613,7 +666,28 @@ impl sharkql_api::CaptureApi for CaptureManager {
     }
 
     fn detail(&self, frame_no: i64) -> Result<FrameDetail> {
-        self.store.detail(frame_no)
+        let detail = self.store.detail(frame_no)?;
+        if !detail.layers.is_empty() {
+            return Ok(detail);
+        }
+        // Layers are no longer stored for every frame. Build a one-frame pcap
+        // from the stored raw bytes and ask tshark for the protocol tree.
+        let (raw, ts_epoch_ns, encap_type) = self.store.frame_info(frame_no)?;
+        if raw.is_empty() {
+            return Ok(detail);
+        }
+        let pcap = build_pcap(pcap_linktype(encap_type), ts_epoch_ns, &raw);
+        let temp = tempfile::Builder::new()
+            .prefix("sharkql-detail-")
+            .suffix(".pcap")
+            .tempfile()
+            .context("create detail temp pcap")?;
+        std::fs::write(temp.path(), pcap).context("write detail temp pcap")?;
+        let dissector = self.dissector.read().clone();
+        let layers = dissector.ek_layers(temp.path())?;
+        let mut loaded = crate::ek::detail_from_layers(frame_no, &layers);
+        loaded.raw = raw;
+        Ok(loaded)
     }
 
     fn stats(&self) -> Result<CaptureStats> {

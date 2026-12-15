@@ -504,7 +504,7 @@ impl Store {
         let connection = guard
             .as_ref()
             .ok_or_else(|| anyhow!("capture store is not open"))?;
-        let pair: Option<(String, Option<Vec<u8>>)> = connection
+        let pair: Option<(Option<String>, Option<Vec<u8>>)> = connection
             .query_row(
                 "SELECT layers, raw FROM frames WHERE frame_no = ?",
                 [frame_no],
@@ -514,8 +514,17 @@ impl Store {
         let Some((layers, raw)) = pair else {
             return Err(anyhow!("frame {frame_no} not found"));
         };
-        let value: serde_json::Value = serde_json::from_str(&layers)?;
-        let mut detail = crate::ek::detail_from_layers(frame_no, &value);
+        let layers = layers.unwrap_or_default();
+        let mut detail = if layers.trim().is_empty() {
+            sharkql_api::FrameDetail {
+                frame_no,
+                layers: Vec::new(),
+                raw: Vec::new(),
+            }
+        } else {
+            let value: serde_json::Value = serde_json::from_str(&layers)?;
+            crate::ek::detail_from_layers(frame_no, &value)
+        };
         detail.raw = raw.unwrap_or_default();
         Ok(detail)
     }
@@ -566,7 +575,11 @@ fn row_values(row: &FrameRow) -> Vec<Value> {
         row.dns_qtype.map(Value::USmallInt).unwrap_or(Value::Null),
         text_or_null(&row.tls_sni),
         text_or_null(&row.info),
-        Value::Text(row.layers.clone()),
+        if row.layers.is_empty() {
+            Value::Null
+        } else {
+            Value::Text(row.layers.clone())
+        },
         if row.raw.is_empty() {
             Value::Null
         } else {

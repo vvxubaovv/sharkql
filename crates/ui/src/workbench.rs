@@ -53,6 +53,154 @@ impl Render for ResizeDragPreview {
     }
 }
 
+struct FollowWindowView {
+    capture: std::sync::Arc<dyn sharkql_api::CaptureApi>,
+    i18n: Rc<I18n>,
+    protocol: StreamProtocol,
+    stream_id: i64,
+    follow: Option<sharkql_api::FollowStream>,
+    follow_text: String,
+    loading: bool,
+    error: Option<String>,
+}
+
+impl FollowWindowView {
+    fn new(
+        capture: std::sync::Arc<dyn sharkql_api::CaptureApi>,
+        i18n: Rc<I18n>,
+        protocol: StreamProtocol,
+        stream_id: i64,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let view = Self {
+            capture,
+            i18n,
+            protocol,
+            stream_id,
+            follow: None,
+            follow_text: String::new(),
+            loading: true,
+            error: None,
+        };
+        let capture = view.capture.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { capture.follow_stream(protocol, stream_id) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(stream) => {
+                        this.follow_text = follow_text(&this.i18n, &stream);
+                        this.follow = Some(stream);
+                        this.error = None;
+                    }
+                    Err(error) => {
+                        this.follow = None;
+                        this.follow_text.clear();
+                        this.error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        view
+    }
+}
+
+impl Render for FollowWindowView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let title = match self.protocol {
+            StreamProtocol::Tcp => self.i18n.t("action.follow_tcp"),
+            StreamProtocol::Udp => self.i18n.t("action.follow_udp"),
+        };
+        let body = if self.loading {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.colors.muted_foreground)
+                .child(self.i18n.t("follow.loading"))
+                .into_any_element()
+        } else if let Some(error) = &self.error {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.colors.danger)
+                .child(format!("{}: {error}", self.i18n.t("follow.error")))
+                .into_any_element()
+        } else if self
+            .follow
+            .as_ref()
+            .map(|follow| follow.chunks.is_empty() && follow.directions.is_empty())
+            .unwrap_or(true)
+        {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.colors.muted_foreground)
+                .child(self.i18n.t("follow.empty"))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scrollbar()
+                .p_4()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(12.))
+                .text_color(theme.colors.foreground)
+                .child(self.follow_text.clone())
+                .into_any_element()
+        };
+        let mut header = div()
+            .h(px(52.))
+            .px_5()
+            .flex()
+            .items_center()
+            .gap_4()
+            .bg(theme.colors.list_head)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{title} {}", self.stream_id)),
+            );
+        if let Some(follow) = &self.follow {
+            header = header.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(format!(
+                        "{}: {}    {}: {}",
+                        self.i18n.t("follow.client"),
+                        follow.client,
+                        self.i18n.t("follow.server"),
+                        follow.server
+                    )),
+            );
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.background)
+            .text_color(theme.colors.foreground)
+            .child(header)
+            .child(body)
+    }
+}
+
 pub struct WorkbenchView {
     settings: std::sync::Arc<SettingsStore>,
     capture: std::sync::Arc<dyn sharkql_api::CaptureApi>,
@@ -504,41 +652,44 @@ impl WorkbenchView {
         let Some((protocol, stream_id)) = self.selected_stream() else {
             return;
         };
-        self.screen = Screen::Follow;
-        self.follow = None;
-        self.follow_text.clear();
-        self.follow_protocol = protocol;
-        self.follow_stream_id = Some(stream_id);
-        self.follow_loading = true;
-        self.follow_error = None;
-
+        // Match Wireshark: the main window keeps the capture and immediately
+        // narrows it to the followed stream, while the stream itself opens in
+        // a separate window.
+        self.pending_select_frame = None;
+        self.pending_filter = Some(format!(
+            "{}stream == {}",
+            match protocol {
+                StreamProtocol::Tcp => "tcp.",
+                StreamProtocol::Udp => "udp.",
+            },
+            stream_id
+        ));
         let capture = self.capture.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { capture.follow_stream(protocol, stream_id) })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.screen != Screen::Follow || this.follow_stream_id != Some(stream_id) {
-                    return;
-                }
-                this.follow_loading = false;
-                match result {
-                    Ok(stream) => {
-                        this.follow_text = follow_text(&this.i18n, &stream);
-                        this.follow = Some(stream);
-                        this.follow_error = None;
-                    }
-                    Err(error) => {
-                        this.follow = None;
-                        this.follow_text.clear();
-                        this.follow_error = Some(error.to_string());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let i18n = self.i18n.clone();
+        let title = format!(
+            "SharkQL - {} {}",
+            match protocol {
+                StreamProtocol::Tcp => "TCP",
+                StreamProtocol::Udp => "UDP",
+            },
+            stream_id
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(260.), px(140.)),
+                size: size(px(920.), px(640.)),
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..TitlebarOptions::default()
+            }),
+            ..WindowOptions::default()
+        };
+        if let Err(error) = cx.open_window(options, move |_window, cx| {
+            cx.new(|cx| FollowWindowView::new(capture, i18n, protocol, stream_id, cx))
+        }) {
+            self.error = Some(format!("open follow window: {error}"));
+        }
         cx.notify();
     }
 

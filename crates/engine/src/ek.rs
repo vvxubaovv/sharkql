@@ -362,7 +362,10 @@ pub fn parse_layers(layers: &Value, fallback_frame_no: i64) -> Option<FrameRow> 
         dns_qname,
         dns_qtype,
         tls_sni,
-        layers: serde_json::to_string(layers).unwrap_or_else(|_| "{}".into()),
+        // Full packet trees are loaded on demand for the selected frame.
+        // Storing them for every frame duplicated stream reassembly data
+        // (HTTP bodies, MIME multipart, TCP segments) tens of times.
+        layers: String::new(),
         raw,
     })
 }

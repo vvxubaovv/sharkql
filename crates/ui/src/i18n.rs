@@ -72,6 +72,8 @@ impl I18n {
             (Language::EnUs, "action.clear") => "Clear",
             (Language::ZhCn, "action.copy") => "复制 SQL",
             (Language::EnUs, "action.copy") => "Copy SQL",
+            (Language::ZhCn, "action.copy_text") => "复制",
+            (Language::EnUs, "action.copy_text") => "Copy",
             (Language::ZhCn, "action.copied") => "已复制",
             (Language::EnUs, "action.copied") => "Copied",
             (Language::ZhCn, "action.close") => "关闭",

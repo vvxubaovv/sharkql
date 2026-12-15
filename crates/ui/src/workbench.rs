@@ -18,6 +18,7 @@ use sharkql_kernel::{Context as KernelContext, Plugin, PluginMeta};
 use sharkql_mcp::{ChannelUiController, McpStatus, McpTools, UiCommand};
 
 use crate::assistant::{run_agent, AiMessage, AssistantConfig};
+use crate::selectable_text::SelectableText;
 use crate::i18n::{I18n, Language};
 use crate::settings::SettingsStore;
 
@@ -247,6 +248,10 @@ pub struct WorkbenchView {
     resize: Option<ResizeState>,
     assistant_input: Entity<TextareaState>,
     assistant_messages: Vec<AiMessage>,
+    assistant_selection_owner: Rc<std::cell::Cell<Option<usize>>>,
+    expanded_tool_results: std::collections::HashSet<usize>,
+    assistant_markdown_views: std::cell::RefCell<Vec<crate::markdown::MarkdownView>>,
+    assistant_text_views: std::cell::RefCell<Vec<Option<Entity<SelectableText>>>>,
     assistant_loading: bool,
     assistant_error: Option<String>,
     error: Option<String>,
@@ -369,6 +374,10 @@ impl WorkbenchView {
             resize: None,
             assistant_input,
             assistant_messages: Vec::new(),
+            assistant_selection_owner: Rc::new(std::cell::Cell::new(None)),
+            expanded_tool_results: std::collections::HashSet::new(),
+            assistant_markdown_views: std::cell::RefCell::new(Vec::new()),
+            assistant_text_views: std::cell::RefCell::new(Vec::new()),
             assistant_loading: false,
             assistant_error: None,
             error: None,
@@ -403,10 +412,7 @@ impl WorkbenchView {
     }
 
     fn open_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Capture", &["pcap", "pcapng"])
-            .pick_file()
-        else {
+        let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
         self.open_path(path, cx);
@@ -614,7 +620,7 @@ impl WorkbenchView {
                         this.exact_loading = false;
                         match result {
                             Ok(exact) => {
-                                this.collapsed_exact = default_collapsed_protocols(&exact);
+                                this.collapsed_exact = default_collapsed_nodes(&exact);
                                 this.exact = Some(exact);
                                 this.exact_error = None;
                             }
@@ -806,10 +812,13 @@ impl WorkbenchView {
 
     fn new_assistant_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.assistant_messages.clear();
+        self.expanded_tool_results.clear();
         self.assistant_error = None;
         self.assistant_loading = false;
-        self.assistant_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.assistant_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
         self.assistant_follow = true;
         self.assistant_scroll.scroll_to_bottom();
         cx.notify();
@@ -836,8 +845,10 @@ impl WorkbenchView {
             return;
         }
         self.assistant_messages.push(AiMessage::user(text));
-        self.assistant_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.assistant_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
         self.assistant_follow = true;
         self.assistant_scroll.scroll_to_bottom();
         self.assistant_loading = true;
@@ -1947,7 +1958,7 @@ impl WorkbenchView {
     }
 
     fn render_assistant(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::global(cx);
+        let theme = Theme::global(cx).clone();
         let config = self.settings.config();
         let has_key = self.assistant_has_key
             || !self.ai_key_input.read(cx).value().trim().is_empty();
@@ -2074,47 +2085,119 @@ impl WorkbenchView {
             );
 
         let mut list = div().flex().flex_col().gap_2().p_3();
-        for message in &self.assistant_messages {
+        let selection_owner = self.assistant_selection_owner.clone();
+        let mut markdown_views = self.assistant_markdown_views.borrow_mut();
+        let mut text_views = self.assistant_text_views.borrow_mut();
+        let message_count = self.assistant_messages.len();
+        while markdown_views.len() < message_count {
+            let index = markdown_views.len();
+            markdown_views.push(crate::markdown::MarkdownView::new(
+                400_000 + index * 20_000,
+                selection_owner.clone(),
+                12.0,
+            ));
+        }
+        while text_views.len() < message_count {
+            text_views.push(None);
+        }
+        if markdown_views.len() > message_count {
+            markdown_views.truncate(message_count);
+        }
+        if text_views.len() > message_count {
+            text_views.truncate(message_count);
+            self.assistant_selection_owner.set(None);
+        }
+        for (message_index, message) in self.assistant_messages.iter().enumerate() {
             if message.role == "system" {
                 continue;
             }
-            if message.role == "tool" {
-                let mut text = message.content.clone();
-                if text.len() > 1500 {
-                    text = text.chars().take(1500).collect();
-                    text.push_str("...");
+            let is_tool = message.role == "tool";
+            let is_user = message.role == "user";
+            let selection_color = theme.colors.accent.opacity(0.28).to_rgb();
+            if is_tool || is_user {
+                let color = if is_tool {
+                    theme.colors.muted_foreground.to_rgb()
+                } else {
+                    theme.colors.foreground.to_rgb()
+                };
+                let size = if is_tool { 11.0 } else { 12.0 };
+                let mono = is_tool;
+                let text = message.content.clone();
+                if text_views[message_index].is_none() {
+                    let owner = selection_owner.clone();
+                    let id = 800_000 + message_index;
+                    let entity = cx.new(|cx| {
+                        let mut view = SelectableText::new(
+                            id,
+                            owner,
+                            text.clone(),
+                            color,
+                            size,
+                            selection_color,
+                            cx,
+                        );
+                        view.set_monospace(mono, cx);
+                        view
+                    });
+                    text_views[message_index] = Some(entity);
+                } else if let Some(entity) = text_views[message_index].clone() {
+                    entity.update(cx, |view, cx| {
+                        view.set_text(text, cx);
+                        view.set_style(color, size, cx);
+                        view.set_monospace(mono, cx);
+                    });
                 }
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .rounded(px(6.))
-                        .bg(theme.colors.list)
-                        .border_1()
-                        .border_color(theme.colors.border)
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(theme.colors.muted_foreground)
-                                .child(format!(
-                                    "{} · {}",
-                                    self.i18n.t("assistant.tool"),
-                                    message.name.as_deref().unwrap_or("tool")
-                                )),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(px(11.))
-                                .child(text),
-                        ),
+            } else {
+                markdown_views[message_index].set_content(
+                    message.content.clone(),
+                    &theme,
+                    12.0,
+                    cx,
                 );
+            }
+
+            if is_tool {
+                let expanded = self.expanded_tool_results.contains(&message_index);
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(6.))
+                    .bg(theme.colors.list)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .child(
+                        div()
+                            .id(("tool-result-toggle", message_index))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(theme.colors.muted_foreground)
+                            .child(if expanded { "▾" } else { "▸" })
+                            .child(format!(
+                                "{} · {}",
+                                self.i18n.t("assistant.tool"),
+                                message.name.as_deref().unwrap_or("tool")
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_tool_results.remove(&message_index) {
+                                    this.expanded_tool_results.insert(message_index);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                if expanded {
+                    if let Some(entity) = text_views[message_index].clone() {
+                        card = card.child(entity);
+                    }
+                }
+                list = list.child(card);
                 continue;
             }
 
-            let is_user = message.role == "user";
             let mut block = div()
                 .flex()
                 .flex_col()
@@ -2135,11 +2218,13 @@ impl WorkbenchView {
                         }),
                 );
             if !message.content.is_empty() {
-                block = if is_user {
-                    block.child(div().text_size(px(12.)).child(message.content.clone()))
+                if is_user {
+                    if let Some(entity) = text_views[message_index].clone() {
+                        block = block.child(entity);
+                    }
                 } else {
-                    block.child(crate::markdown::render_markdown(&message.content, &theme))
-                };
+                    block = block.child(markdown_views[message_index].render(&theme));
+                }
             }
             if let Some(calls) = &message.tool_calls {
                 for call in calls.as_array().into_iter().flatten() {
@@ -2231,19 +2316,52 @@ impl WorkbenchView {
         }
 
         let body = div()
-            .id("assistant-scroll-body")
             .flex_1()
             .min_h(px(0.))
-            .track_scroll(&self.assistant_scroll)
-            .overflow_y_scrollbar()
-            .on_scroll(cx.listener(|this, _, _, cx| {
-                let at_bottom = assistant_at_bottom(&this.assistant_scroll);
-                if this.assistant_follow != at_bottom {
-                    this.assistant_follow = at_bottom;
-                    cx.notify();
-                }
-            }))
-            .child(list);
+            .relative()
+            .child(
+                div()
+                    .id("assistant-scroll-body")
+                    .size_full()
+                    .track_scroll(&self.assistant_scroll)
+                    .overflow_y_scroll()
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        let scrolling_up = match event.delta {
+                            ScrollDelta::Pixels(point) => point.y.as_f32() > 0.0,
+                            ScrollDelta::Lines(point) => point.y > 0.0,
+                        };
+                        if scrolling_up {
+                            this.assistant_follow = false;
+                            cx.notify();
+                        }
+                    }))
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        // Never disable follow from a scroll event: GPUI also
+                        // emits these for layout/content changes.
+                        if !this.assistant_follow
+                            && assistant_at_bottom(&this.assistant_scroll)
+                        {
+                            this.assistant_follow = true;
+                            cx.notify();
+                        }
+                    }))
+                    .child(list),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(8.))
+                    .child(
+                        Scrollbar::vertical(&self.assistant_scroll)
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| {
+                                styles.thumb(|thumb| thumb.bg(theme.colors.accent))
+                            }),
+                    ),
+            );
         let input = div()
             .p_2()
             .flex()
@@ -2283,6 +2401,9 @@ impl WorkbenchView {
                             if control && event.keystroke.key.eq_ignore_ascii_case("enter") {
                                 this.send_assistant(window, cx);
                                 cx.stop_propagation();
+                            } else {
+                                this.assistant_follow = true;
+                                this.assistant_scroll.scroll_to_bottom();
                             }
                         },
                     ))
@@ -2936,12 +3057,16 @@ fn normalize_api_key(key: &str) -> String {
     key.trim().to_string()
 }
 
-fn default_collapsed_protocols(exact: &ExactDetail) -> std::collections::HashSet<usize> {
+fn default_collapsed_nodes(exact: &ExactDetail) -> std::collections::HashSet<usize> {
+    // Start with every protocol and every nested field group folded. Expanding
+    // a protocol reveals only its direct fields; expanding a field group
+    // reveals its children. This matches a normal protocol-tree inspector
+    // instead of dumping all inner groups open.
     exact
         .items
         .iter()
         .enumerate()
-        .filter(|(index, item)| item.is_proto && exact_has_children(exact, *index))
+        .filter(|(index, _)| exact_has_children(exact, *index))
         .map(|(index, _)| index)
         .collect()
 }

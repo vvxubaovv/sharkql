@@ -25,7 +25,6 @@ CREATE TABLE IF NOT EXISTS frames (
     frame_no       BIGINT PRIMARY KEY,
     ts_epoch_ns    BIGINT,
     ts_rel_ns      BIGINT,
-    cap_len        INTEGER,
     frame_len      INTEGER,
     encap_type     INTEGER,
     protocols      VARCHAR,
@@ -47,8 +46,6 @@ CREATE TABLE IF NOT EXISTS frames (
     tcp_seq        BIGINT,
     tcp_ack        BIGINT,
     tcp_window     BIGINT,
-    tcp_payload    BLOB,
-    udp_payload    BLOB,
     http_method    VARCHAR,
     http_host      VARCHAR,
     http_uri       VARCHAR,
@@ -57,7 +54,6 @@ CREATE TABLE IF NOT EXISTS frames (
     dns_qtype      USMALLINT,
     tls_sni        VARCHAR,
     info           VARCHAR,
-    layers         VARCHAR,
     raw            BLOB,
     tcp_retransmission          BOOLEAN,
     tcp_fast_retransmission     BOOLEAN,
@@ -93,6 +89,9 @@ impl Store {
         let connection =
             Connection::open(path).with_context(|| format!("open DuckDB {}", path.display()))?;
         connection.execute_batch(SCHEMA)?;
+        // BLOB-heavy tables compress noticeably better with zstd than the
+        // default auto codec; DuckDB still evaluates contains(raw, ?) normally.
+        connection.execute_batch("SET force_compression='zstd'")?;
         *self.connection.lock() = Some(connection);
         *self.path.lock() = Some(path.to_path_buf());
         Ok(())
@@ -223,7 +222,8 @@ impl Store {
             None => "frame_no ASC".to_string(),
         };
         let rows_sql = format!(
-            "SELECT frame_no, ts_epoch_ns, ts_rel_ns, frame_len, cap_len, protocols, top_protocol, \
+            "SELECT frame_no, ts_epoch_ns, ts_rel_ns, frame_len, \
+             COALESCE(octet_length(raw), 0) AS cap_len, protocols, top_protocol, \
              ip_src, ip_dst, src_port, dst_port, info, tcp_stream, udp_stream \
              FROM frames WHERE {} ORDER BY {sort_sql} LIMIT ? OFFSET ?",
             compiled.sql
@@ -414,9 +414,9 @@ impl Store {
     }
 
     pub fn follow_stream(&self, protocol: StreamProtocol, stream_id: i64) -> Result<FollowStream> {
-        let (stream_column, payload_column) = match protocol {
-            StreamProtocol::Tcp => ("tcp_stream", "tcp_payload"),
-            StreamProtocol::Udp => ("udp_stream", "udp_payload"),
+        let stream_column = match protocol {
+            StreamProtocol::Tcp => "tcp_stream",
+            StreamProtocol::Udp => "udp_stream",
         };
         let guard = self.connection.lock();
         let connection = guard
@@ -447,8 +447,8 @@ impl Store {
             "SELECT frame_no, \
                     COALESCE(ip_src, '') || COALESCE(':' || CAST(src_port AS VARCHAR), ''), \
                     COALESCE(ip_dst, '') || COALESCE(':' || CAST(dst_port AS VARCHAR), ''), \
-                    {payload_column}, tcp_seq \
-             FROM frames WHERE {stream_column} = ? AND {payload_column} IS NOT NULL \
+                    raw, tcp_seq, encap_type \
+             FROM frames WHERE {stream_column} = ? AND raw IS NOT NULL \
              ORDER BY frame_no"
         );
         let mut statement = connection.prepare(&rows_sql)?;
@@ -459,13 +459,17 @@ impl Store {
                 row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 row.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default(),
                 row.get::<_, Option<i64>>(4).unwrap_or(None),
+                row.get::<_, Option<i32>>(5).unwrap_or(None).unwrap_or(1) as u16,
             ))
         })?;
 
         let mut client_segments = Vec::new();
         let mut server_segments = Vec::new();
         for row in rows {
-            let (frame_no, src, dst, data, seq) = row?;
+            let (frame_no, src, dst, raw, seq, encap_type) = row?;
+            let Some(data) = extract_payload(encap_type, &raw, protocol) else {
+                continue;
+            };
             if data.is_empty() {
                 continue;
             }
@@ -504,29 +508,21 @@ impl Store {
         let connection = guard
             .as_ref()
             .ok_or_else(|| anyhow!("capture store is not open"))?;
-        let pair: Option<(Option<String>, Option<Vec<u8>>)> = connection
+        let raw: Option<Vec<u8>> = connection
             .query_row(
-                "SELECT layers, raw FROM frames WHERE frame_no = ?",
+                "SELECT raw FROM frames WHERE frame_no = ?",
                 [frame_no],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .ok();
-        let Some((layers, raw)) = pair else {
+        let Some(raw) = raw else {
             return Err(anyhow!("frame {frame_no} not found"));
         };
-        let layers = layers.unwrap_or_default();
-        let mut detail = if layers.trim().is_empty() {
-            sharkql_api::FrameDetail {
-                frame_no,
-                layers: Vec::new(),
-                raw: Vec::new(),
-            }
-        } else {
-            let value: serde_json::Value = serde_json::from_str(&layers)?;
-            crate::ek::detail_from_layers(frame_no, &value)
-        };
-        detail.raw = raw.unwrap_or_default();
-        Ok(detail)
+        Ok(sharkql_api::FrameDetail {
+            frame_no,
+            layers: Vec::new(),
+            raw,
+        })
     }
 }
 
@@ -535,7 +531,6 @@ fn row_values(row: &FrameRow) -> Vec<Value> {
         Value::BigInt(row.frame_no),
         Value::BigInt(row.ts_epoch_ns),
         Value::BigInt(row.ts_rel_ns),
-        Value::Int(row.cap_len),
         Value::Int(row.frame_len),
         Value::Int(row.encap_type as i32),
         Value::Text(row.protocols.clone()),
@@ -557,16 +552,6 @@ fn row_values(row: &FrameRow) -> Vec<Value> {
         row.tcp_seq.map(Value::BigInt).unwrap_or(Value::Null),
         row.tcp_ack.map(Value::BigInt).unwrap_or(Value::Null),
         row.tcp_window.map(Value::BigInt).unwrap_or(Value::Null),
-        if row.tcp_payload.is_empty() {
-            Value::Null
-        } else {
-            Value::Blob(row.tcp_payload.clone())
-        },
-        if row.udp_payload.is_empty() {
-            Value::Null
-        } else {
-            Value::Blob(row.udp_payload.clone())
-        },
         text_or_null(&row.http_method),
         text_or_null(&row.http_host),
         text_or_null(&row.http_uri),
@@ -575,11 +560,6 @@ fn row_values(row: &FrameRow) -> Vec<Value> {
         row.dns_qtype.map(Value::USmallInt).unwrap_or(Value::Null),
         text_or_null(&row.tls_sni),
         text_or_null(&row.info),
-        if row.layers.is_empty() {
-            Value::Null
-        } else {
-            Value::Text(row.layers.clone())
-        },
         if row.raw.is_empty() {
             Value::Null
         } else {
@@ -590,6 +570,162 @@ fn row_values(row: &FrameRow) -> Vec<Value> {
         Value::Boolean(row.tcp_spurious_retransmission),
         Value::Boolean(row.tcp_out_of_order),
     ]
+}
+
+fn extract_payload(
+    encap_type: u16,
+    raw: &[u8],
+    protocol: StreamProtocol,
+) -> Option<Vec<u8>> {
+    let (ip_offset, ip_version) = match encap_type {
+        1 => {
+            if raw.len() < 14 {
+                return None;
+            }
+            let mut offset = 14usize;
+            let mut ethertype = u16::from_be_bytes([raw[12], raw[13]]);
+            while matches!(ethertype, 0x8100 | 0x88a8 | 0x9100) {
+                if raw.len() < offset + 4 {
+                    return None;
+                }
+                ethertype = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]);
+                offset += 4;
+            }
+            let version = match ethertype {
+                0x0800 => 4,
+                0x86DD => 6,
+                _ => return None,
+            };
+            (offset, version)
+        }
+        113 => {
+            if raw.len() < 16 {
+                return None;
+            }
+            let ethertype = u16::from_be_bytes([raw[14], raw[15]]);
+            let version = match ethertype {
+                0x0800 => 4,
+                0x86DD => 6,
+                _ => return None,
+            };
+            (16, version)
+        }
+        0 | 108 => {
+            if raw.len() < 4 {
+                return None;
+            }
+            let family = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let version = if family == 2 {
+                4
+            } else if matches!(family, 10 | 24 | 28 | 30) {
+                6
+            } else {
+                return None;
+            };
+            (4, version)
+        }
+        101 | 12 => {
+            let version = raw.first()? >> 4;
+            if version != 4 && version != 6 {
+                return None;
+            }
+            (0, version)
+        }
+        _ => {
+            let version = raw.first()? >> 4;
+            if version != 4 && version != 6 {
+                return None;
+            }
+            (0, version)
+        }
+    };
+    let ip = raw.get(ip_offset..)?;
+    let expected_proto = match protocol {
+        StreamProtocol::Tcp => 6u8,
+        StreamProtocol::Udp => 17u8,
+    };
+    let (l4, l4_len, proto) = if ip_version == 4 {
+        if ip.len() < 20 || ip[0] >> 4 != 4 {
+            return None;
+        }
+        let ihl = usize::from(ip[0] & 0x0F) * 4;
+        if ihl < 20 || ip.len() < ihl {
+            return None;
+        }
+        let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        let fragment = u16::from_be_bytes([ip[6], ip[7]]);
+        if fragment & 0x1FFF != 0 || fragment & 0x2000 != 0 {
+            return None;
+        }
+        let l4_len = total_len.saturating_sub(ihl).min(ip.len() - ihl);
+        (ip.get(ihl..)?.get(..l4_len)?, l4_len, ip[9])
+    } else {
+        if ip.len() < 40 || ip[0] >> 4 != 6 {
+            return None;
+        }
+        let payload_len = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
+        let l4_len = payload_len.min(ip.len() - 40);
+        let mut offset = 40usize;
+        let mut next = ip[6];
+        let end = offset + l4_len;
+        loop {
+            match next {
+                6 | 17 => break,
+                0 | 43 | 60 => {
+                    if ip.len() < offset + 2 {
+                        return None;
+                    }
+                    let length = (usize::from(ip[offset + 1]) + 1) * 8;
+                    if length == 0 || offset + length > end {
+                        return None;
+                    }
+                    next = ip[offset];
+                    offset += length;
+                }
+                51 => {
+                    if ip.len() < offset + 2 {
+                        return None;
+                    }
+                    let length = (usize::from(ip[offset + 1]) + 2) * 4;
+                    if length == 0 || offset + length > end {
+                        return None;
+                    }
+                    next = ip[offset];
+                    offset += length;
+                }
+                44 => return None,
+                _ => return None,
+            }
+        }
+        let payload = ip.get(offset..end)?;
+        (payload, payload.len(), next)
+    };
+    if proto != expected_proto || l4.len() < l4_len {
+        return None;
+    }
+    match protocol {
+        StreamProtocol::Tcp => {
+            if l4.len() < 20 {
+                return None;
+            }
+            let header_len = usize::from(l4[12] >> 4) * 4;
+            if header_len < 20 || header_len > l4.len() {
+                return None;
+            }
+            Some(l4[header_len..].to_vec())
+        }
+        StreamProtocol::Udp => {
+            if l4.len() < 8 {
+                return None;
+            }
+            let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]]));
+            let payload_len = udp_len.saturating_sub(8);
+            if payload_len > l4.len() - 8 {
+                return None;
+            }
+            Some(l4[8..8 + payload_len].to_vec())
+        }
+    }
 }
 
 fn validate_readonly_sql(sql: &str) -> Result<()> {

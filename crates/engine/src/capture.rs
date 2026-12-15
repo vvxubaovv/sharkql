@@ -488,7 +488,7 @@ impl CaptureManager {
     }
 
     fn cache_path(&self, source: &Path) -> PathBuf {
-        const CACHE_VERSION: &str = "sharkql-cache-v7";
+        const CACHE_VERSION: &str = "sharkql-cache-v8";
         let root = self
             .settings
             .cache_dir()

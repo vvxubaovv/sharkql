@@ -670,7 +670,7 @@ impl Compiler {
         match field {
             "frame.number" => Ok("frame_no"),
             "frame.len" => Ok("frame_len"),
-            "frame.cap_len" => Ok("cap_len"),
+            "frame.cap_len" => Ok("octet_length(raw)"),
             "ip.proto" => Ok("ip_proto"),
             "ip.ttl" => Ok("ip_ttl"),
             "tcp.srcport" => Ok("src_port"),

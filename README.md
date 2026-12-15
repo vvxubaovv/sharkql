@@ -66,7 +66,7 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 捕获缓存：按源文件规范路径 + 大小 + mtime 生成稳定 DuckDB 缓存；同一文件再次打开直接复用，不再重新跑 tshark。
 - 包缓存目录可在设置页用系统文件夹选择器修改，默认 `%LOCALAPPDATA%\SharkQL\captures`；修改后新打开的抓包使用新目录。
 - 导入管线：tshark 单进程解析，EK JSON 交给 4 个并行 worker 反序列化，再按帧序批量写入 DuckDB；DuckDB 仍保持单写连接以避免锁竞争。
-- 导入体积优化：不再保存整棵 EK `layers`（其中包含大量每帧重复的 TCP 重组、HTTP body、MIME 数据）；保留 `raw` 和 TCP/UDP payload，详情树按需从单帧 pcap 生成，缓存版本 `v7`。导入时关闭 tshark 内部 TCP 流重组，`follow_stream` 仍使用自研 seq 重组。
+- 导入体积优化：数据库保留 `raw`（`frame contains` 需要）与过滤/列表元数据，不再保存整棵 EK `layers`、`tcp_payload`/`udp_payload` 和冗余 `cap_len`；Follow 从 `raw` 按 TCP/UDP 头部解析 payload 并继续自研 seq 重组；详情树按需从单帧 pcap 生成。DuckDB 启用 zstd，缓存版本 `v8`。
 - 导入进度：状态栏显示已导入帧数、按源文件大小估算的百分比和进度条。
 - 包列表：信息列使用弹性宽度，窗口较窄时优先保证 SYN/ACK/FIN 等 TCP 标志可见。
 - 包列表列头可点击排序：帧号、时间、源、目的、协议、长度，支持升序/降序，排序在 SQL 层执行并保留过滤器。
@@ -74,6 +74,7 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - MCP 健壮性：所有工具参数严格校验并返回可修正的错误提示；每次调用有 12 秒超时、panic 兜底和开始/结束日志，不会卡死 MCP 或 AI 循环。
 - `sql_query`：只允许单条只读 SELECT/WITH，拒绝写操作、PRAGMA、外部文件函数和多语句；最多返回 200 行并标记 `truncated`。
 - AI 对话支持连续多轮；发给 Provider 的系统提示始终只有一份。
+- AI 消息内容支持鼠标拖选、`Ctrl+A`、`Ctrl+C` 复制（Markdown 段落和代码块同样可选择）；发送消息或输入文字后自动滚动到底部，向上滚动暂停跟随、回到底部恢复。
 - AI Provider 使用 SSE 流式解析，兼容一次性 JSON；消息按 OpenAI 标准形状发送（不发送空 content、name、reasoning_content 等非标准字段）。AI 工具轮数可在设置页配置，默认 64，范围 1-256；HTTP 180 秒超时。
 - 顶栏不再重复放「打开捕获」；从欢迎页打开，关闭当前捕获后可重新打开。
 - 命令行直接打开：`sharkql.exe path\to\capture.pcapng`。

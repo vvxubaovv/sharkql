@@ -1,6 +1,7 @@
 pub mod assistant;
 pub mod i18n;
 pub mod markdown;
+pub mod selectable_text;
 pub mod settings;
 pub mod workbench;
 

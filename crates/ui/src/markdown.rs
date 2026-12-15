@@ -4,12 +4,17 @@
 //! constructs that show up in chat answers: headings, paragraphs, lists,
 //! quotes, rules, fenced code and inline emphasis/code/links.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::component::Theme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, AnyElement, Font, FontStyle, FontWeight, StrikethroughStyle, StyledText, TextRun,
-    UnderlineStyle,
+    div, px, AnyElement, App, Div, Entity, Font, FontStyle, FontWeight, Rgba, StyledText,
+    StrikethroughStyle, TextRun, UnderlineStyle,
 };
+
+use crate::selectable_text::SelectableText;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 #[derive(Clone, Copy, Default)]
@@ -381,3 +386,160 @@ pub fn render_markdown(source: &str, theme: &Theme) -> AnyElement {
     }
     column.into_any_element()
 }
+
+/// One rendered Markdown reply whose blocks are selectable text views.
+pub struct MarkdownView {
+    source: String,
+    id_base: usize,
+    base_size: f32,
+    owner: Rc<Cell<Option<usize>>>,
+    blocks: Vec<Block>,
+    entities: Vec<Option<Entity<SelectableText>>>,
+    colors: Option<(Rgba, Rgba, Rgba)>,
+}
+
+impl MarkdownView {
+    pub fn new(id_base: usize, owner: Rc<Cell<Option<usize>>>, base_size: f32) -> Self {
+        Self {
+            source: String::new(),
+            id_base,
+            base_size,
+            owner,
+            blocks: Vec::new(),
+            entities: Vec::new(),
+            colors: None,
+        }
+    }
+
+    pub fn set_content(
+        &mut self,
+        source: String,
+        theme: &Theme,
+        base_size: f32,
+        cx: &mut App,
+    ) {
+        let colors = (
+            theme.colors.foreground.to_rgb(),
+            theme.colors.accent.to_rgb(),
+            theme.colors.muted_foreground.to_rgb(),
+        );
+        let same = self.source == source
+            && (self.base_size - base_size).abs() < 0.01
+            && self.colors == Some(colors);
+        if same {
+            return;
+        }
+        self.source = source;
+        self.base_size = base_size;
+        self.colors = Some(colors);
+        self.blocks = parse(&self.source, theme);
+        self.entities.clear();
+        let owner = self.owner.clone();
+        for (index, block) in self.blocks.iter().enumerate() {
+            let id = self.id_base + index;
+            match block {
+                Block::Text { text, runs, size, .. } => {
+                    let text = text.clone();
+                    let runs = runs.clone();
+                    let size = *size;
+                    let entity = cx.new(|cx| {
+                        let mut view = SelectableText::new(
+                            id,
+                            owner.clone(),
+                            text,
+                            colors.0,
+                            size,
+                            colors.1.opacity(0.28),
+                            cx,
+                        );
+                        view.set_runs(runs, cx);
+                        view
+                    });
+                    self.entities.push(Some(entity));
+                }
+                Block::Code { text, .. } => {
+                    let text = text.trim_end().to_string();
+                    let entity = cx.new(|cx| {
+                        let mut view = SelectableText::new(
+                            id,
+                            owner.clone(),
+                            text,
+                            colors.0,
+                            (base_size - 1.0).max(9.0),
+                            colors.1.opacity(0.28),
+                            cx,
+                        );
+                        view.set_monospace(true, cx);
+                        view
+                    });
+                    self.entities.push(Some(entity));
+                }
+                Block::Rule => self.entities.push(None),
+            }
+        }
+    }
+
+    pub fn render(&self, theme: &Theme) -> Div {
+        let mut column = div().flex().flex_col().gap_2().w_full().min_w(px(0.));
+        for (index, block) in self.blocks.iter().enumerate() {
+            match block {
+                Block::Text { size, quote, .. } => {
+                    let Some(entity) = self.entities.get(index).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let mut el = div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .text_size(px(*size))
+                        .child(entity.clone());
+                    if *quote {
+                        el = el
+                            .pl_2()
+                            .py_1()
+                            .border_l_2()
+                            .border_color(theme.colors.accent)
+                            .bg(theme.colors.accent.opacity(0.07));
+                    }
+                    column = column.child(el);
+                }
+                Block::Code { lang, .. } => {
+                    let Some(entity) = self.entities.get(index).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let mut card = div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .rounded(px(6.))
+                        .bg(theme.colors.list)
+                        .border_1()
+                        .border_color(theme.colors.border)
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1();
+                    if !lang.trim().is_empty() {
+                        card = card.child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(theme.colors.muted_foreground)
+                                .child(lang.to_uppercase()),
+                        );
+                    }
+                    card = card.child(entity.clone());
+                    column = column.child(card);
+                }
+                Block::Rule => {
+                    column = column.child(
+                        div()
+                            .w_full()
+                            .h(px(1.))
+                            .my_2()
+                            .bg(theme.colors.border),
+                    );
+                }
+            }
+        }
+        column
+    }
+}
+

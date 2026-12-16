@@ -27,12 +27,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const EXTERNAL_CANDIDATE_LIMIT: u64 = 20_000;
 const EXTERNAL_MATCH_CACHE_LIMIT: usize = 1_000_000;
+const IMPORT_BATCH_QUEUE_CAPACITY: usize = 2;
 
 fn external_candidate_limit() -> u64 {
     std::env::var("SHARKQL_EXTERNAL_CANDIDATE_LIMIT")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(EXTERNAL_CANDIDATE_LIMIT)
+}
+
+fn import_batch_queue_capacity() -> usize {
+    std::env::var("SHARKQL_IMPORT_BATCH_QUEUE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(IMPORT_BATCH_QUEUE_CAPACITY)
+        .clamp(1, 16)
 }
 
 #[derive(Clone, Debug)]
@@ -597,16 +606,11 @@ impl Dissector {
             );
         }
         log::info!(
-            "import finished: {total} frames in {} ms ({}){}",
+            "dissection finished: {total} frames in {} ms ({}){}",
             started.elapsed().as_millis(),
             path.display(),
             if warning.is_some() { " [partial]" } else { "" }
         );
-        let _ = events.try_send(ImportEvent::Finished {
-            frames: total,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            warning: warning.clone(),
-        });
         Ok(ImportOutcome {
             frames: total,
             warning,
@@ -1052,11 +1056,49 @@ impl sharkql_api::CaptureApi for CaptureManager {
         std::thread::Builder::new()
             .name("sharkql-import".into())
             .spawn(move || {
-                let batch_store = store.clone();
-                let result =
+                let import_started = Instant::now();
+                let writer_store = store.clone();
+                let (batch_tx, batch_rx) =
+                    async_channel::bounded::<Vec<FrameRow>>(import_batch_queue_capacity());
+                let writer_thread = match std::thread::Builder::new()
+                    .name("sharkql-import-db".into())
+                    .spawn(move || -> Result<()> {
+                        while let Ok(batch) = batch_rx.recv_blocking() {
+                            writer_store.insert_batch(&batch)?;
+                        }
+                        Ok(())
+                    }) {
+                    Ok(thread) => thread,
+                    Err(error) => {
+                        importing.store(false, Ordering::SeqCst);
+                        store.close();
+                        let _ = std::fs::remove_file(&database_for_thread);
+                        let _ = std::fs::remove_file(database_for_thread.with_extension("wal"));
+                        let _ = events_for_thread.try_send(ImportEvent::Failed {
+                            message: format!("spawn database writer: {error}"),
+                        });
+                        return;
+                    }
+                };
+                let parse_result =
                     dissector.import_file(&path_for_thread, &events_for_thread, move |batch| {
-                        batch_store.insert_batch(&batch)
+                        batch_tx
+                            .send_blocking(batch)
+                            .map_err(|_| anyhow!("database writer stopped"))
                     });
+                let writer_result = writer_thread
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("database writer thread panicked")));
+                let result = match (parse_result, writer_result) {
+                    (Ok(outcome), Ok(())) => Ok(outcome),
+                    (Err(error), Ok(())) => Err(error),
+                    (Err(error), Err(writer_error)) => {
+                        Err(error.context(format!("database writer failed: {writer_error}")))
+                    }
+                    (Ok(_), Err(writer_error)) => {
+                        Err(anyhow!("database writer failed: {writer_error}"))
+                    }
+                };
                 let finish_error = match &result {
                     Ok(outcome) => store.finish_import(outcome.warning.as_deref()).err(),
                     Err(_) => None,
@@ -1079,7 +1121,20 @@ impl sharkql_api::CaptureApi for CaptureManager {
                             message: format!("finish import: {error}"),
                         });
                     }
-                    _ => {}
+                    (Ok(outcome), None) => {
+                        let elapsed_ms = import_started.elapsed().as_millis() as u64;
+                        log::info!(
+                            "import committed: {} frames in {} ms ({})",
+                            outcome.frames,
+                            elapsed_ms,
+                            path_for_thread.display()
+                        );
+                        let _ = events_for_thread.try_send(ImportEvent::Finished {
+                            frames: outcome.frames,
+                            elapsed_ms,
+                            warning: outcome.warning.clone(),
+                        });
+                    }
                 }
             })?;
 

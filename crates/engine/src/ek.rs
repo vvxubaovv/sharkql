@@ -188,6 +188,51 @@ fn make_info(
     top_protocol.to_ascii_uppercase()
 }
 
+#[derive(Default)]
+struct TcpExpertFlags {
+    retransmission: bool,
+    fast_retransmission: bool,
+    spurious_retransmission: bool,
+    out_of_order: bool,
+    keep_alive: bool,
+}
+
+impl TcpExpertFlags {
+    fn from_layers(layers: &Value) -> Self {
+        let mut flags = Self::default();
+        if let Some(expert) = layers.get("tcp").and_then(|tcp| tcp.get("_ws_expert")) {
+            flags.inspect(expert);
+        }
+        flags
+    }
+
+    fn inspect(&mut self, value: &Value) {
+        match value {
+            Value::String(message) => self.apply(message),
+            Value::Array(values) => {
+                for value in values {
+                    self.inspect(value);
+                }
+            }
+            Value::Object(values) => {
+                for value in values.values() {
+                    self.inspect(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply(&mut self, message: &str) {
+        let message = message.to_ascii_lowercase();
+        self.retransmission |= message.contains("retransmission");
+        self.fast_retransmission |= message.contains("fast retransmission");
+        self.spurious_retransmission |= message.contains("spurious retransmission");
+        self.out_of_order |= message.contains("out of order") || message.contains("out-of-order");
+        self.keep_alive |= message.contains("keep-alive") || message.contains("keep alive");
+    }
+}
+
 /// Parse the `layers` object of one EK packet.
 ///
 /// `fallback_frame_no` is used when tshark omits `frame.number`.
@@ -248,18 +293,14 @@ pub fn parse_layers(layers: &Value, fallback_frame_no: i64) -> Option<FrameRow> 
     let tcp_ack = hex_integer(layers, "tcp", "tcp_tcp_ack_raw");
     let tcp_window = integer(layers, "tcp", "tcp_tcp_window_size");
     // `tshark -T ek` does not expose tcp.analysis.* booleans directly; it
-    // attaches an expert message to the TCP layer. Derive the flags from those
-    // messages so display filters can use them without a second tshark pass.
-    let expert_text = serde_json::to_string(layers)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let tcp_retransmission = expert_text.contains("retransmission");
-    let tcp_fast_retransmission = expert_text.contains("fast retransmission");
-    let tcp_spurious_retransmission = expert_text.contains("spurious retransmission");
-    let tcp_out_of_order =
-        expert_text.contains("out of order") || expert_text.contains("out-of-order");
-    let tcp_keep_alive =
-        expert_text.contains("keep-alive") || expert_text.contains("keep alive");
+    // attaches expert messages to the TCP layer. Read only those messages
+    // instead of serializing and lowercasing every layer of the packet.
+    let expert = TcpExpertFlags::from_layers(layers);
+    let tcp_retransmission = expert.retransmission;
+    let tcp_fast_retransmission = expert.fast_retransmission;
+    let tcp_spurious_retransmission = expert.spurious_retransmission;
+    let tcp_out_of_order = expert.out_of_order;
+    let tcp_keep_alive = expert.keep_alive;
     let tcp_payload = text(layers, "tcp", "tcp_tcp_payload_raw")
         .or_else(|| text(layers, "tcp", "tcp_tcp_payload"))
         .and_then(|value| parse_hex_bytes(&value))
@@ -454,6 +495,22 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn derives_tcp_flags_from_expert_message_arrays() {
+        let layers = json!({
+            "tcp": {
+                "_ws_expert": [
+                    {"_ws_expert__ws_expert_message": "Duplicate ACK (#1)"},
+                    {"_ws_expert__ws_expert_message": "This frame is a (suspected) fast retransmission"}
+                ]
+            }
+        });
+        let row = parse_layers(&layers, 7).unwrap();
+        assert!(row.tcp_retransmission);
+        assert!(row.tcp_fast_retransmission);
+        assert!(!row.tcp_spurious_retransmission);
     }
 }
 

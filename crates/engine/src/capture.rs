@@ -483,8 +483,13 @@ impl Dissector {
                 while let Ok((sequence, line)) = work_rx.recv_blocking() {
                     let row = serde_json::from_str::<serde_json::Value>(&line)
                         .ok()
-                        .and_then(|value| value.get("layers").cloned())
-                        .and_then(|layers| crate::ek::parse_layers(&layers, sequence as i64));
+                        .and_then(|value| {
+                            value
+                                .get("layers")
+                                .and_then(|layers| {
+                                    crate::ek::parse_layers(layers, sequence as i64)
+                                })
+                        });
                     if result_tx.send_blocking((sequence, row)).is_err() {
                         break;
                     }

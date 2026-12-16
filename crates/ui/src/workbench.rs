@@ -219,6 +219,7 @@ pub struct WorkbenchView {
     query_ms: u64,
     sort: Option<PacketSort>,
     pending_filter: Option<String>,
+    pending_tshark_path: Option<String>,
     pending_select_frame: Option<i64>,
     sql_preview: Option<String>,
     sql_copied: bool,
@@ -254,6 +255,7 @@ pub struct WorkbenchView {
     assistant_text_views: std::cell::RefCell<Vec<Option<Entity<SelectableText>>>>,
     assistant_loading: bool,
     assistant_error: Option<String>,
+    warning: Option<String>,
     error: Option<String>,
     screen: Screen,
     importing: bool,
@@ -345,6 +347,7 @@ impl WorkbenchView {
             query_ms: 0,
             sort: None,
             pending_filter: None,
+            pending_tshark_path: None,
             pending_select_frame: None,
             sql_preview: None,
             sql_copied: false,
@@ -380,6 +383,7 @@ impl WorkbenchView {
             assistant_text_views: std::cell::RefCell::new(Vec::new()),
             assistant_loading: false,
             assistant_error: None,
+            warning: None,
             error: None,
             screen: Screen::Main,
             importing: false,
@@ -412,14 +416,22 @@ impl WorkbenchView {
     }
 
     fn open_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = rfd::FileDialog::new().pick_file() else {
-            return;
-        };
-        self.open_path(path, cx);
+        // Native dialogs run their own modal message loop. Use rfd's
+        // background-thread async dialog instead of entering that loop while
+        // GPUI owns a mutable App borrow; otherwise closing the dialog can
+        // re-enter GPUI and wedge the window.
+        cx.spawn(async move |this, cx| {
+            if let Some(file) = rfd::AsyncFileDialog::new().pick_file().await {
+                let path = file.path().to_path_buf();
+                this.update(cx, |this, cx| this.open_path(path, cx)).ok();
+            }
+        })
+        .detach();
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.error = None;
+        self.warning = None;
         self.screen = Screen::Main;
         self.importing = true;
         self.import_frames = 0;
@@ -479,13 +491,17 @@ impl WorkbenchView {
                 self.import_bytes = bytes;
                 self.import_total_bytes = total_bytes;
             }
-            ImportEvent::Finished { frames, .. } => {
+            ImportEvent::Finished {
+                frames, warning, ..
+            } => {
                 self.importing = false;
                 self.import_frames = frames;
+                self.warning = warning;
                 self.start_query(cx);
             }
             ImportEvent::Failed { message } => {
                 self.importing = false;
+                self.warning = None;
                 self.error = Some(message);
             }
         }
@@ -950,6 +966,7 @@ impl WorkbenchView {
             self.selected_exact = None;
             self.selected = None;
             self.error = None;
+            self.warning = None;
         }
         cx.notify();
     }
@@ -1192,6 +1209,14 @@ impl WorkbenchView {
                         .text_size(px(11.))
                         .text_color(theme.colors.danger)
                         .child(error),
+                )
+            })
+            .when_some(self.warning.clone(), |el, warning| {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.colors.warning)
+                        .child(format!("{}: {warning}", self.i18n.t("import.warning"))),
                 )
             })
             .when_some(self.sql_preview.clone(), |el, preview| {
@@ -2691,19 +2716,26 @@ impl WorkbenchView {
                                         Button::new("locate-tshark")
                                             .outline()
                                             .label(self.i18n.t("action.locate"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if let Some(path) = rfd::FileDialog::new()
-                                                    .add_filter("tshark", &["exe"])
-                                                    .pick_file()
-                                                {
-                                                    this.tshark_input.update(cx, |state, cx| {
-                                                        state.set_value(
-                                                            path.display().to_string(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
+                                            .on_click(cx.listener(|_this, _, _window, cx| {
+                                                cx.spawn(async move |this, cx| {
+                                                    if let Some(file) = rfd::AsyncFileDialog::new()
+                                                        .add_filter("tshark", &["exe"])
+                                                        .pick_file()
+                                                        .await
+                                                    {
+                                                        let path = file
+                                                            .path()
+                                                            .display()
+                                                            .to_string();
+                                                        this.update(cx, |this, cx| {
+                                                            this.pending_tshark_path =
+                                                                Some(path);
+                                                            cx.notify();
+                                                        })
+                                                        .ok();
+                                                    }
+                                                })
+                                                .detach();
                                             })),
                                     )
                                     .into_any_element(),
@@ -2734,27 +2766,38 @@ impl WorkbenchView {
                                             .outline()
                                             .label(self.i18n.t("action.choose_folder"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                if let Some(path) = rfd::FileDialog::new()
-                                                    .set_directory(this.cache_dir_display.clone())
-                                                    .pick_folder()
-                                                {
-                                                    let path = path.display().to_string();
-                                                    match this.settings.set_cache_dir(Some(path.clone())) {
-                                                        Ok(()) => {
-                                                            this.cache_dir_display = path;
-                                                            this.settings_status = Some(
-                                                                this.i18n
-                                                                    .t("settings.cache_dir_saved")
-                                                                    .to_string(),
-                                                            );
-                                                        }
-                                                        Err(error) => {
-                                                            this.settings_status =
-                                                                Some(error.to_string());
-                                                        }
+                                                let start_dir = this.cache_dir_display.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    if let Some(folder) = rfd::AsyncFileDialog::new()
+                                                        .set_directory(start_dir)
+                                                        .pick_folder()
+                                                        .await
+                                                    {
+                                                        let path = folder
+                                                            .path()
+                                                            .display()
+                                                            .to_string();
+                                                        this.update(cx, |this, cx| {
+                                                            match this.settings.set_cache_dir(Some(path.clone())) {
+                                                                Ok(()) => {
+                                                                    this.cache_dir_display = path;
+                                                                    this.settings_status = Some(
+                                                                        this.i18n
+                                                                            .t("settings.cache_dir_saved")
+                                                                            .to_string(),
+                                                                    );
+                                                                }
+                                                                Err(error) => {
+                                                                    this.settings_status =
+                                                                        Some(error.to_string());
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        })
+                                                        .ok();
                                                     }
-                                                    cx.notify();
-                                                }
+                                                })
+                                                .detach();
                                             })),
                                     )
                                     .child(
@@ -3001,6 +3044,10 @@ impl WorkbenchView {
 
 impl Render for WorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(path) = self.pending_tshark_path.take() {
+            self.tshark_input
+                .update(cx, |state, cx| state.set_value(path, window, cx));
+        }
         if let Some(filter) = self.pending_filter.take() {
             self.filter_input
                 .update(cx, |state, cx| state.set_value(filter, window, cx));

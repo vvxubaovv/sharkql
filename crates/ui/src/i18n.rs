@@ -347,6 +347,8 @@ impl I18n {
             (Language::EnUs, "import.started") => "Import started",
             (Language::ZhCn, "import.finished") => "导入完成",
             (Language::EnUs, "import.finished") => "Import finished",
+            (Language::ZhCn, "import.warning") => "导入警告（已保留可解析帧）",
+            (Language::EnUs, "import.warning") => "Import warning (readable frames kept)",
 
             _ => key,
         }

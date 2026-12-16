@@ -211,7 +211,11 @@ pub enum ImportEvent {
         bytes: u64,
         total_bytes: u64,
     },
-    Finished { frames: u64, elapsed_ms: u64 },
+    Finished {
+        frames: u64,
+        elapsed_ms: u64,
+        warning: Option<String>,
+    },
     Failed { message: String },
 }
 

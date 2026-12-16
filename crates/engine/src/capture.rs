@@ -25,6 +25,12 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Clone, Debug)]
+pub struct ImportOutcome {
+    pub frames: u64,
+    pub warning: Option<String>,
+}
+
 pub struct Dissector {
     path: Option<PathBuf>,
     version: String,
@@ -220,7 +226,7 @@ impl Dissector {
         path: &Path,
         events: &Sender<ImportEvent>,
         on_batch: impl FnMut(Vec<FrameRow>) -> Result<()> + Send + 'static,
-    ) -> Result<u64> {
+    ) -> Result<ImportOutcome> {
         let tshark = self.path.as_deref().ok_or_else(|| {
             anyhow!(self
                 .error
@@ -298,10 +304,15 @@ impl Dissector {
             async_channel::bounded::<(u64, Option<FrameRow>)>(worker_count * 16);
 
         let reader_thread = std::thread::spawn(move || -> Result<()> {
-            let reader = BufReader::new(stdout);
+            let mut reader = BufReader::new(stdout);
             let mut sequence = 0u64;
-            for line in reader.lines() {
-                let line = line?;
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                if reader.read_until(b'\n', &mut buf)? == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf);
                 let trimmed = line.trim();
                 if trimmed.is_empty() || !trimmed.contains("\"layers\"") {
                     continue;
@@ -402,44 +413,91 @@ impl Dissector {
         let total = collector_thread
             .join()
             .unwrap_or_else(|_| Err(anyhow!("EK collector thread panicked")))?;
-        reader_result?;
 
         let status = child.wait()?;
         let stderr_text = stderr_thread.join().unwrap_or_default();
-        if !status.success() {
-            let detail = stderr_text
-                .lines()
-                .rev()
-                .take(4)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join(" | ");
-            return Err(anyhow!(
-                "tshark exited with {}: {}",
-                status.code().unwrap_or(-1),
-                detail
-            ));
-        }
+        let detail = diagnostic_summary(&stderr_text);
         if total == 0 {
+            let reader_detail = match &reader_result {
+                Ok(()) => String::new(),
+                Err(error) => format!("; {error}"),
+            };
             return Err(anyhow!(
-                "tshark produced no packets ({} )",
-                stderr_text.lines().last().unwrap_or("no diagnostics")
+                "tshark produced no packets ({} ){reader_detail}",
+                if detail.is_empty() {
+                    "no diagnostics"
+                } else {
+                    detail.as_str()
+                }
             ));
         }
 
+        let mut warning = None;
+        if let Err(error) = &reader_result {
+            warning = Some(format!(
+                "some packet data could not be read after importing {total} frames: {error}"
+            ));
+        }
+        if !status.success() {
+            let exit = status.code().unwrap_or(-1);
+            warning = Some(match warning {
+                Some(previous) => format!("{previous}; tshark exited with {exit}: {detail}"),
+                None => format!(
+                    "tshark reported damaged or incomplete input after importing {total} readable frames (exit {exit}): {detail}"
+                ),
+            });
+        } else if warning.is_none() && stderr_looks_damaged(&stderr_text) {
+            warning = Some(format!(
+                "tshark reported damaged input after importing {total} readable frames: {detail}"
+            ));
+        }
+
+        if let Some(warning) = &warning {
+            log::warn!(
+                "import warning after {total} frames ({}): {warning}",
+                path.display()
+            );
+        }
         log::info!(
-            "import finished: {total} frames in {} ms ({})",
+            "import finished: {total} frames in {} ms ({}){}",
             started.elapsed().as_millis(),
-            path.display()
+            path.display(),
+            if warning.is_some() { " [partial]" } else { "" }
         );
         let _ = events.try_send(ImportEvent::Finished {
             frames: total,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            warning: warning.clone(),
         });
-        Ok(total)
+        Ok(ImportOutcome { frames: total, warning })
     }
+}
+
+fn diagnostic_summary(stderr_text: &str) -> String {
+    stderr_text
+        .lines()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn stderr_looks_damaged(stderr_text: &str) -> bool {
+    let lower = stderr_text.to_ascii_lowercase();
+    [
+        "cut short",
+        "truncated",
+        "malformed",
+        "corrupt",
+        "damaged",
+        "invalid packet",
+        "appears to have been",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -583,6 +641,7 @@ impl sharkql_api::CaptureApi for CaptureManager {
             {
                 let frames = self.store.frame_count().unwrap_or(0);
                 if frames > 0 {
+                    let warning = self.store.import_warning().unwrap_or(None);
                     *self.current.lock() = Some(path.clone());
                     let _ = events.try_send(ImportEvent::Started {
                         path: path.display().to_string(),
@@ -598,6 +657,7 @@ impl sharkql_api::CaptureApi for CaptureManager {
                     let _ = events.try_send(ImportEvent::Finished {
                         frames,
                         elapsed_ms: 0,
+                        warning,
                     });
                     return Ok(());
                 }
@@ -626,17 +686,31 @@ impl sharkql_api::CaptureApi for CaptureManager {
                     &events_for_thread,
                     move |batch| batch_store.insert_batch(&batch),
                 );
-                let finished = result.is_ok() && store.finish_import().is_ok();
+                let finish_error = match &result {
+                    Ok(outcome) => store
+                        .finish_import(outcome.warning.as_deref())
+                        .err(),
+                    Err(_) => None,
+                };
+                let finished = result.is_ok() && finish_error.is_none();
                 if !finished {
                     store.close();
                     let _ = std::fs::remove_file(&database_for_thread);
                     let _ = std::fs::remove_file(database_for_thread.with_extension("wal"));
                 }
                 importing.store(false, Ordering::SeqCst);
-                if let Err(error) = result {
-                    let _ = events_for_thread.try_send(ImportEvent::Failed {
-                        message: error.to_string(),
-                    });
+                match (&result, &finish_error) {
+                    (Err(error), _) => {
+                        let _ = events_for_thread.try_send(ImportEvent::Failed {
+                            message: error.to_string(),
+                        });
+                    }
+                    (Ok(_), Some(error)) => {
+                        let _ = events_for_thread.try_send(ImportEvent::Failed {
+                            message: format!("finish import: {error}"),
+                        });
+                    }
+                    _ => {}
                 }
             })?;
 

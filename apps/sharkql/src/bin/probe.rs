@@ -31,13 +31,19 @@ fn main() -> anyhow::Result<()> {
     let (tx, _rx) = async_channel::unbounded();
     let batch_store = store.clone();
     let import_started = std::time::Instant::now();
-    let frames =
+    let outcome =
         dissector.import_file(&path, &tx, move |batch| batch_store.insert_batch(&batch))?;
-    store.finish_import()?;
+    store.finish_import(outcome.warning.as_deref())?;
     println!(
-        "imported {frames} frames in {} ms, store count {}",
+        "imported {} frames in {} ms, store count {}{}",
+        outcome.frames,
         import_started.elapsed().as_millis(),
-        store.frame_count()?
+        store.frame_count()?,
+        outcome
+            .warning
+            .as_deref()
+            .map(|warning| format!("\nwarning: {warning}"))
+            .unwrap_or_default()
     );
 
     for expression in [

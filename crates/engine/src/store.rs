@@ -123,15 +123,38 @@ impl Store {
         Ok(())
     }
 
-    pub fn finish_import(&self) -> Result<()> {
+    pub fn finish_import(&self, warning: Option<&str>) -> Result<()> {
         let guard = self.connection.lock();
         if let Some(connection) = guard.as_ref() {
             connection.execute_batch(
-                "INSERT OR REPLACE INTO cache_meta(key, value) VALUES ('complete', '1');\
-                 CHECKPOINT;",
+                "INSERT OR REPLACE INTO cache_meta(key, value) VALUES ('complete', '1');",
             )?;
+            if let Some(warning) = warning {
+                connection.execute(
+                    "INSERT OR REPLACE INTO cache_meta(key, value) VALUES ('warning', ?)",
+                    [warning],
+                )?;
+            } else {
+                connection.execute_batch("DELETE FROM cache_meta WHERE key = 'warning';")?;
+            }
+            connection.execute_batch("CHECKPOINT;")?;
         }
         Ok(())
+    }
+
+    pub fn import_warning(&self) -> Result<Option<String>> {
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let warning: Option<String> = connection
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'warning'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(warning)
     }
 
     pub fn is_import_complete(&self) -> Result<bool> {

@@ -2,6 +2,7 @@ pub mod assistant;
 pub mod filter_hints;
 pub mod i18n;
 pub mod markdown;
+pub mod packet_paging;
 pub mod selectable_text;
 pub mod settings;
 pub mod workbench;

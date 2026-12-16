@@ -26,6 +26,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const EXTERNAL_CANDIDATE_LIMIT: u64 = 20_000;
+const EXTERNAL_MATCH_CACHE_LIMIT: usize = 1_000_000;
 
 fn external_candidate_limit() -> u64 {
     std::env::var("SHARKQL_EXTERNAL_CANDIDATE_LIMIT")
@@ -38,6 +39,12 @@ fn external_candidate_limit() -> u64 {
 pub struct ImportOutcome {
     pub frames: u64,
     pub warning: Option<String>,
+}
+
+struct ExternalFilterMatches {
+    source: PathBuf,
+    filter: String,
+    frame_nos: Arc<[i64]>,
 }
 
 pub struct Dissector {
@@ -426,7 +433,10 @@ impl Dissector {
                     .unwrap_or(2)
             })
             .clamp(1, 6);
-        log::info!("importing {} with {worker_count} parser workers", path.display());
+        log::info!(
+            "importing {} with {worker_count} parser workers",
+            path.display()
+        );
         let (work_tx, work_rx) = async_channel::bounded::<(u64, String)>(worker_count * 16);
         let (result_tx, result_rx) =
             async_channel::bounded::<(u64, Option<FrameRow>)>(worker_count * 16);
@@ -597,7 +607,10 @@ impl Dissector {
             elapsed_ms: started.elapsed().as_millis() as u64,
             warning: warning.clone(),
         });
-        Ok(ImportOutcome { frames: total, warning })
+        Ok(ImportOutcome {
+            frames: total,
+            warning,
+        })
     }
 }
 
@@ -750,6 +763,7 @@ pub struct CaptureManager {
     settings: Settings,
     current: parking_lot::Mutex<Option<PathBuf>>,
     importing: Arc<AtomicBool>,
+    external_matches: parking_lot::Mutex<Option<ExternalFilterMatches>>,
 }
 
 impl CaptureManager {
@@ -766,6 +780,7 @@ impl CaptureManager {
             settings,
             current: parking_lot::Mutex::new(None),
             importing: Arc::new(AtomicBool::new(false)),
+            external_matches: parking_lot::Mutex::new(None),
         })
     }
 
@@ -792,6 +807,19 @@ impl CaptureManager {
             .lock()
             .clone()
             .ok_or_else(|| anyhow!("no capture is open"))?;
+        let cached_frame_nos = self
+            .external_matches
+            .lock()
+            .as_ref()
+            .filter(|cached| cached.source == source && cached.filter == filter)
+            .map(|cached| cached.frame_nos.clone());
+        if let Some(frame_nos) = cached_frame_nos {
+            let mut result = self
+                .store
+                .query_external(&frame_nos, offset, limit, sort, filter)?;
+            result.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok(result);
+        }
 
         // Simple positive filters on one protocol can first be narrowed in
         // DuckDB. Small candidate sets are exported to a temporary pcapng;
@@ -872,13 +900,19 @@ impl CaptureManager {
                 }
             }
         }
-        let mut result = self.store.query_external(
-            &frame_nos,
-            offset,
-            limit,
-            sort,
-            filter,
-        )?;
+        let frame_nos: Arc<[i64]> = frame_nos.into();
+        if frame_nos.len() <= EXTERNAL_MATCH_CACHE_LIMIT {
+            *self.external_matches.lock() = Some(ExternalFilterMatches {
+                source,
+                filter: filter.to_string(),
+                frame_nos: frame_nos.clone(),
+            });
+        } else {
+            *self.external_matches.lock() = None;
+        }
+        let mut result = self
+            .store
+            .query_external(&frame_nos, offset, limit, sort, filter)?;
         result.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(result)
     }
@@ -953,6 +987,7 @@ impl CaptureManager {
             ));
         }
         *self.dissector.write() = Arc::new(next);
+        *self.external_matches.lock() = None;
         Ok(())
     }
 }
@@ -962,6 +997,7 @@ impl sharkql_api::CaptureApi for CaptureManager {
         if self.importing.load(Ordering::SeqCst) {
             return Err(anyhow!("an import is already running"));
         }
+        *self.external_matches.lock() = None;
         let dissector = self.dissector.read().clone();
         if dissector.path().is_none() {
             return Err(anyhow!(
@@ -984,9 +1020,7 @@ impl sharkql_api::CaptureApi for CaptureManager {
                     let _ = events.try_send(ImportEvent::Started {
                         path: path.display().to_string(),
                     });
-                    let total_bytes = std::fs::metadata(&path)
-                        .map(|meta| meta.len())
-                        .unwrap_or(0);
+                    let total_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
                     let _ = events.try_send(ImportEvent::Progress {
                         frames,
                         bytes: total_bytes,
@@ -1019,15 +1053,12 @@ impl sharkql_api::CaptureApi for CaptureManager {
             .name("sharkql-import".into())
             .spawn(move || {
                 let batch_store = store.clone();
-                let result = dissector.import_file(
-                    &path_for_thread,
-                    &events_for_thread,
-                    move |batch| batch_store.insert_batch(&batch),
-                );
+                let result =
+                    dissector.import_file(&path_for_thread, &events_for_thread, move |batch| {
+                        batch_store.insert_batch(&batch)
+                    });
                 let finish_error = match &result {
-                    Ok(outcome) => store
-                        .finish_import(outcome.warning.as_deref())
-                        .err(),
+                    Ok(outcome) => store.finish_import(outcome.warning.as_deref()).err(),
                     Err(_) => None,
                 };
                 let finished = result.is_ok() && finish_error.is_none();
@@ -1164,6 +1195,7 @@ impl sharkql_api::CaptureApi for CaptureManager {
         }
         *self.current.lock() = None;
         self.store.close();
+        *self.external_matches.lock() = None;
         Ok(())
     }
 }

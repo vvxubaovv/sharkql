@@ -158,6 +158,10 @@ impl I18n {
             (Language::EnUs, "packets.info") => "Info",
             (Language::ZhCn, "packets.no_match") => "没有匹配的包",
             (Language::EnUs, "packets.no_match") => "No matching packets",
+            (Language::ZhCn, "packets.page_loading") => "正在加载更多帧…",
+            (Language::EnUs, "packets.page_loading") => "Loading more frames…",
+            (Language::ZhCn, "packets.page_failed") => "加载失败，点击重试",
+            (Language::EnUs, "packets.page_failed") => "Load failed, click to retry",
 
             (Language::ZhCn, "detail.title") => "包详情",
             (Language::EnUs, "detail.title") => "Packet Details",

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -5,11 +6,11 @@ use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
-use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{ClipboardItem, ExternalPaths};
 use gpui_kit::prelude::*;
+use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::*;
+use gpui_kit::{ClipboardItem, ExternalPaths};
 use serde_json::Value;
 use sharkql_api::{
     Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent, PacketSort,
@@ -19,9 +20,40 @@ use sharkql_kernel::{Context as KernelContext, Plugin, PluginMeta};
 use sharkql_mcp::{ChannelUiController, McpStatus, McpTools, UiCommand};
 
 use crate::assistant::{run_agent, AiMessage, AssistantConfig};
-use crate::selectable_text::SelectableText;
 use crate::i18n::{I18n, Language};
+use crate::packet_paging::{packet_page_window, PacketPageWindow, PACKET_PAGE_SIZE};
+use crate::selectable_text::SelectableText;
 use crate::settings::SettingsStore;
+
+struct PacketPageDecoration {
+    view: WeakEntity<WorkbenchView>,
+    generation: u64,
+}
+
+impl UniformListDecoration for PacketPageDecoration {
+    fn compute(
+        &self,
+        visible_range: std::ops::Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _scroll_offset: Point<Pixels>,
+        _item_height: Pixels,
+        _item_count: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let view = self.view.clone();
+        let generation = self.generation;
+        let first = visible_range.start;
+        let last_exclusive = visible_range.end;
+        cx.defer(move |cx| {
+            view.update(cx, |this, cx| {
+                this.on_packet_rows_visible(generation, first, last_exclusive, cx);
+            })
+            .ok();
+        });
+        div().into_any_element()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -218,7 +250,14 @@ pub struct WorkbenchView {
     ai_key_input: Entity<InputState>,
     tshark_input: Entity<InputState>,
     cache_dir_display: String,
-    rows: Rc<Vec<FrameRow>>,
+    packet_pages: HashMap<usize, Rc<Vec<FrameRow>>>,
+    packet_page_errors: HashMap<usize, String>,
+    packet_page_queue: VecDeque<usize>,
+    packet_page_loading: Option<usize>,
+    packet_page_window: Option<PacketPageWindow>,
+    packet_visible_range: Option<(usize, usize)>,
+    active_query: String,
+    active_sort: Option<PacketSort>,
     total: u64,
     filtered: u64,
     query_ms: u64,
@@ -334,8 +373,8 @@ impl WorkbenchView {
             .clone()
             .filter(|path| !path.trim().is_empty())
             .unwrap_or_else(default_cache_dir);
-        let assistant_input =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder(i18n.t("assistant.placeholder")));
+        let assistant_input = cx
+            .new(|cx| TextareaState::new(window, cx).placeholder(i18n.t("assistant.placeholder")));
         let mcp_tools = ctx
             .require::<McpTools>("mcp.tools")
             .ok()
@@ -370,7 +409,14 @@ impl WorkbenchView {
             ai_key_input,
             tshark_input,
             cache_dir_display,
-            rows: Rc::new(Vec::new()),
+            packet_pages: HashMap::new(),
+            packet_page_errors: HashMap::new(),
+            packet_page_queue: VecDeque::new(),
+            packet_page_loading: None,
+            packet_page_window: None,
+            packet_visible_range: None,
+            active_query: String::new(),
+            active_sort: None,
             total: 0,
             filtered: 0,
             query_ms: 0,
@@ -462,17 +508,168 @@ impl WorkbenchView {
     }
 
     fn open_dropped_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
-        let Some(path) = paths
-            .paths()
-            .iter()
-            .find(|path| path.is_file())
-            .cloned()
-        else {
+        let Some(path) = paths.paths().iter().find(|path| path.is_file()).cloned() else {
             self.error = Some(self.i18n.t("error.drop_file").to_string());
             cx.notify();
             return;
         };
         self.open_path(path, cx);
+    }
+
+    fn clear_packet_pages(&mut self) {
+        self.packet_pages.clear();
+        self.packet_page_errors.clear();
+        self.packet_page_queue.clear();
+        self.packet_page_loading = None;
+        self.packet_page_window = None;
+        self.packet_visible_range = None;
+        self.active_query.clear();
+        self.active_sort = None;
+    }
+
+    fn displayed_row_count(&self) -> usize {
+        usize::try_from(self.filtered).unwrap_or(usize::MAX)
+    }
+
+    fn packet_row(&self, index: usize) -> Option<&FrameRow> {
+        let page = index / PACKET_PAGE_SIZE;
+        let offset = index % PACKET_PAGE_SIZE;
+        self.packet_pages
+            .get(&page)
+            .and_then(|rows| rows.get(offset))
+    }
+
+    fn find_loaded_frame(&self, frame_no: i64) -> Option<usize> {
+        self.packet_pages.iter().find_map(|(page, rows)| {
+            rows.iter()
+                .position(|row| row.frame_no == frame_no)
+                .map(|index| page * PACKET_PAGE_SIZE + index)
+        })
+    }
+
+    fn on_packet_rows_visible(
+        &mut self,
+        generation: u64,
+        first: usize,
+        last_exclusive: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.query_generation || self.querying {
+            return;
+        }
+        let row_count = self.displayed_row_count();
+        let Some(window) = packet_page_window(first, last_exclusive, row_count) else {
+            return;
+        };
+        let window_changed = self.packet_page_window != Some(window);
+        self.packet_page_window = Some(window);
+        self.packet_visible_range = Some((first, last_exclusive));
+
+        let before = self.packet_pages.len();
+        self.packet_pages.retain(|page, _| window.contains(*page));
+        self.packet_page_errors
+            .retain(|page, _| window.contains(*page));
+        let evicted = self.packet_pages.len() != before;
+
+        let mut queue = VecDeque::new();
+        for page in window.first_page..=window.last_page {
+            queue.push_back(page);
+        }
+        for page in (window.last_page + 1)..=window.keep_end {
+            queue.push_back(page);
+        }
+        for page in (window.keep_start..window.first_page).rev() {
+            queue.push_back(page);
+        }
+        queue.retain(|page| {
+            !self.packet_pages.contains_key(page)
+                && !self.packet_page_errors.contains_key(page)
+                && Some(*page) != self.packet_page_loading
+        });
+        let queue_changed = queue != self.packet_page_queue;
+        self.packet_page_queue = queue;
+        self.drive_packet_page_queue(generation, cx);
+        if window_changed || evicted || queue_changed {
+            cx.notify();
+        }
+    }
+
+    fn drive_packet_page_queue(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if generation != self.query_generation
+            || self.querying
+            || self.packet_page_loading.is_some()
+        {
+            return;
+        }
+        loop {
+            let Some(page) = self.packet_page_queue.pop_front() else {
+                return;
+            };
+            if self
+                .packet_page_window
+                .is_some_and(|window| !window.contains(page))
+                || self.packet_pages.contains_key(&page)
+                || self.packet_page_errors.contains_key(&page)
+            {
+                continue;
+            }
+            let offset = page.saturating_mul(PACKET_PAGE_SIZE);
+            let row_count = self.displayed_row_count();
+            let Some(limit) = row_count
+                .checked_sub(offset)
+                .map(|remaining| remaining.min(PACKET_PAGE_SIZE))
+                .filter(|limit| *limit > 0)
+            else {
+                continue;
+            };
+            self.packet_page_loading = Some(page);
+            let capture = self.capture.clone();
+            let query = self.active_query.clone();
+            let sort = self.active_sort;
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(
+                        async move { capture.query_sorted(&query, offset, limit, sort) },
+                    )
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.query_generation != generation {
+                        return;
+                    }
+                    this.packet_page_loading = None;
+                    let wanted = this
+                        .packet_page_window
+                        .is_some_and(|window| window.contains(page));
+                    if wanted {
+                        match result {
+                            Ok(result) => {
+                                this.packet_pages.insert(page, Rc::new(result.rows));
+                                this.packet_page_errors.remove(&page);
+                            }
+                            Err(error) => {
+                                this.packet_page_errors.insert(page, error.to_string());
+                            }
+                        }
+                    }
+                    this.drive_packet_page_queue(generation, cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+    }
+
+    fn retry_packet_page(&mut self, page: usize, generation: u64, cx: &mut Context<Self>) {
+        if generation != self.query_generation || self.querying {
+            return;
+        }
+        self.packet_page_errors.remove(&page);
+        if let Some((first, last_exclusive)) = self.packet_visible_range {
+            self.on_packet_rows_visible(generation, first, last_exclusive, cx);
+        }
+        cx.notify();
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -488,7 +685,10 @@ impl WorkbenchView {
         self.import_total_bytes = 0;
         self.pending_filter = None;
         self.pending_select_frame = None;
-        self.rows = Rc::new(Vec::new());
+        self.clear_packet_pages();
+        self.total = 0;
+        self.filtered = 0;
+        self.query_ms = 0;
         self.detail = None;
         self.exact = None;
         self.exact_loading = false;
@@ -599,7 +799,10 @@ impl WorkbenchView {
         self.filter_history.retain(|item| item != trimmed);
         self.filter_history.insert(0, trimmed.to_string());
         self.filter_history.truncate(12);
-        if let Err(error) = self.settings.set_filter_history(self.filter_history.clone()) {
+        if let Err(error) = self
+            .settings
+            .set_filter_history(self.filter_history.clone())
+        {
             log::warn!("save filter history: {error}");
         }
     }
@@ -620,12 +823,16 @@ impl WorkbenchView {
         self.query_generation = self.query_generation.saturating_add(1);
         let generation = self.query_generation;
         self.querying = true;
+        self.packet_page_loading = None;
+        self.packet_page_queue.clear();
         let capture = self.capture.clone();
         let sort = self.sort;
         let preview = self.capture.filter_sql(&query).ok();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { capture.query_sorted(&query, 0, 20_000, sort) })
+                .background_spawn(
+                    async move { capture.query_sorted(&query, 0, PACKET_PAGE_SIZE, sort) },
+                )
                 .await;
             this.update(cx, |this, cx| {
                 if this.query_generation != generation {
@@ -634,7 +841,10 @@ impl WorkbenchView {
                 this.querying = false;
                 match result {
                     Ok(result) => {
-                        this.rows = Rc::new(result.rows);
+                        this.clear_packet_pages();
+                        this.active_query = query_for_history.clone();
+                        this.active_sort = sort;
+                        this.packet_pages.insert(0, Rc::new(result.rows));
                         this.total = result.total;
                         this.filtered = result.filtered;
                         this.query_ms = result.elapsed_ms;
@@ -650,12 +860,15 @@ impl WorkbenchView {
                         this.selected_exact = None;
                         this.remember_filter_history(&query_for_history);
                         if let Some(target) = this.pending_select_frame.take() {
-                            if let Some(index) =
-                                this.rows.iter().position(|row| row.frame_no == target)
-                            {
+                            if let Some(index) = this.find_loaded_frame(target) {
                                 this.select(index, cx);
-                                this.packet_scroll.scroll_to_item(index, ScrollStrategy::Center);
+                                this.packet_scroll
+                                    .scroll_to_item(index, ScrollStrategy::Center);
+                            } else {
+                                this.packet_scroll.scroll_to_item(0, ScrollStrategy::Top);
                             }
+                        } else {
+                            this.packet_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                     }
                     Err(error) => {
@@ -691,9 +904,10 @@ impl WorkbenchView {
     }
 
     fn locate_frame(&mut self, frame_no: i64, cx: &mut Context<Self>) {
-        if let Some(index) = self.rows.iter().position(|row| row.frame_no == frame_no) {
+        if let Some(index) = self.find_loaded_frame(frame_no) {
             self.select(index, cx);
-            self.packet_scroll.scroll_to_item(index, ScrollStrategy::Center);
+            self.packet_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
             return;
         }
         // The frame may be hidden by the current display filter. Ask for a
@@ -704,7 +918,7 @@ impl WorkbenchView {
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.get(index).cloned() else {
+        let Some(row) = self.packet_row(index).cloned() else {
             return;
         };
         self.selected = Some(index);
@@ -808,8 +1022,7 @@ impl WorkbenchView {
 
     fn render_resize_handle(&self, kind: ResizeKind, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
-        let vertical =
-            matches!(kind, ResizeKind::Assistant | ResizeKind::PacketDetail);
+        let vertical = matches!(kind, ResizeKind::Assistant | ResizeKind::PacketDetail);
         let id = match kind {
             ResizeKind::Assistant => "resize-assistant",
             ResizeKind::PacketDetail => "resize-packet-detail",
@@ -868,16 +1081,13 @@ impl WorkbenchView {
                     let dy = f32::from(event.event.position.y) - state.start_y;
                     match state.kind {
                         ResizeKind::Assistant => {
-                            this.assistant_width =
-                                (state.start_value - dx).clamp(300.0, 620.0);
+                            this.assistant_width = (state.start_value - dx).clamp(300.0, 620.0);
                         }
                         ResizeKind::PacketDetail => {
-                            this.detail_width =
-                                (state.start_value - dx).clamp(180.0, 720.0);
+                            this.detail_width = (state.start_value - dx).clamp(180.0, 720.0);
                         }
                         ResizeKind::DetailBytes => {
-                            this.detail_bytes_height =
-                                (state.start_value - dy).clamp(120.0, 520.0);
+                            this.detail_bytes_height = (state.start_value - dy).clamp(120.0, 520.0);
                         }
                     }
                     cx.notify();
@@ -1044,7 +1254,7 @@ impl WorkbenchView {
         if let Err(error) = self.capture.close() {
             self.error = Some(error.to_string());
         } else {
-            self.rows = Rc::new(Vec::new());
+            self.clear_packet_pages();
             self.total = 0;
             self.filtered = 0;
             self.detail = None;
@@ -1122,9 +1332,9 @@ impl WorkbenchView {
         };
 
         let mut errors = Vec::new();
-        if let Err(error) =
-            self.settings
-                .set_ai(&self.ai_template, &base, &model, max_tool_rounds)
+        if let Err(error) = self
+            .settings
+            .set_ai(&self.ai_template, &base, &model, max_tool_rounds)
         {
             errors.push(error.to_string());
         }
@@ -1370,9 +1580,8 @@ impl WorkbenchView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let value = crate::filter_hints::apply_suggestion(
-                            &current, &insert, namespace,
-                        );
+                        let value =
+                            crate::filter_hints::apply_suggestion(&current, &insert, namespace);
                         this.filter_input.update(cx, |state, cx| {
                             state.set_value(value.clone(), window, cx);
                             state.focus(window, cx);
@@ -1517,19 +1726,12 @@ impl WorkbenchView {
         })
         .when_some(self.sql_preview.clone(), |el, preview| {
             let copy_text = preview.clone();
-            let (preview_label, preview_text) = if let Some(rest) =
-                preview.strip_prefix("-- tshark external filter: ")
-            {
-                (
-                    self.i18n.t("query.external").to_string(),
-                    rest.to_string(),
-                )
-            } else {
-                (
-                    self.i18n.t("query.preview").to_string(),
-                    preview.clone(),
-                )
-            };
+            let (preview_label, preview_text) =
+                if let Some(rest) = preview.strip_prefix("-- tshark external filter: ") {
+                    (self.i18n.t("query.external").to_string(), rest.to_string())
+                } else {
+                    (self.i18n.t("query.preview").to_string(), preview.clone())
+                };
             el.child(
                 div()
                     .p_2()
@@ -1557,9 +1759,7 @@ impl WorkbenchView {
                                 self.i18n.t("action.copy")
                             })
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_text.clone(),
-                                ));
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                                 this.sql_copied = true;
                                 cx.notify();
                             })),
@@ -1612,21 +1812,19 @@ impl WorkbenchView {
                 .min_h(px(0.))
                 .child(filterbar)
                 .child(body);
-            root
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .child(left)
-                        .child(self.render_resize_handle(ResizeKind::Assistant, cx))
-                        .child(self.render_assistant(cx)),
-                )
-                .child(self.render_statusbar(cx))
-                .into_any_element()
+            root.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(left)
+                    .child(self.render_resize_handle(ResizeKind::Assistant, cx))
+                    .child(self.render_assistant(cx)),
+            )
+            .child(self.render_statusbar(cx))
+            .into_any_element()
         } else {
-            root
-                .child(filterbar)
+            root.child(filterbar)
                 .child(body)
                 .child(self.render_statusbar(cx))
                 .into_any_element()
@@ -1719,7 +1917,10 @@ impl WorkbenchView {
 
     fn render_packet_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::global(cx).clone();
-        let rows = self.rows.clone();
+        let row_count = self.displayed_row_count();
+        let pages = self.packet_pages.clone();
+        let page_errors = self.packet_page_errors.clone();
+        let generation = self.query_generation;
         let view = cx.entity().downgrade();
         let i18n = self.i18n.clone();
         let selected = self.selected;
@@ -1792,7 +1993,7 @@ impl WorkbenchView {
                     .flex_1()
                     .h_full()
                     .min_h(px(0.))
-                    .when(rows.is_empty(), |el| {
+                    .when(row_count == 0, |el| {
                         el.child(
                             div()
                                 .size_full()
@@ -1808,7 +2009,7 @@ impl WorkbenchView {
                                 }),
                         )
                     })
-                    .when(!rows.is_empty(), |el| {
+                    .when(row_count > 0, |el| {
                         el.child(
                             div()
                                 .flex_1()
@@ -1816,22 +2017,51 @@ impl WorkbenchView {
                                 .min_h(px(0.))
                                 .relative()
                                 .child(
-                                    uniform_list("packets", rows.len(), move |range, _window, cx| {
-                                        let theme = Theme::global(cx);
-                                        let view = view.clone();
-                                        let i18n = i18n.clone();
-                                        range
-                                            .map(|index| {
-                                                render_packet_row(
-                                                    &rows[index],
-                                                    index,
-                                                    selected == Some(index),
-                                                    theme,
-                                                    &i18n,
-                                                    view.clone(),
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
+                                    uniform_list(
+                                        "packets",
+                                        row_count,
+                                        move |range, _window, cx| {
+                                            let theme = Theme::global(cx).clone();
+                                            let view = view.clone();
+                                            let i18n = i18n.clone();
+                                            let pages = pages.clone();
+                                            let page_errors = page_errors.clone();
+                                            range
+                                                .map(|index| {
+                                                    let page = index / PACKET_PAGE_SIZE;
+                                                    if let Some(row) =
+                                                        pages.get(&page).and_then(|rows| {
+                                                            rows.get(index % PACKET_PAGE_SIZE)
+                                                        })
+                                                    {
+                                                        render_packet_row(
+                                                            row,
+                                                            index,
+                                                            selected == Some(index),
+                                                            &theme,
+                                                            &i18n,
+                                                            view.clone(),
+                                                        )
+                                                    } else {
+                                                        render_packet_placeholder(
+                                                            index,
+                                                            page,
+                                                            page_errors
+                                                                .get(&page)
+                                                                .map(String::as_str),
+                                                            &theme,
+                                                            &i18n,
+                                                            view.clone(),
+                                                            generation,
+                                                        )
+                                                    }
+                                                })
+                                                .collect::<Vec<_>>()
+                                        },
+                                    )
+                                    .with_decoration(PacketPageDecoration {
+                                        view: cx.entity().downgrade(),
+                                        generation,
                                     })
                                     .track_scroll(&self.packet_scroll)
                                     .h_full(),
@@ -2268,12 +2498,7 @@ impl WorkbenchView {
                         .rounded(px(2.))
                         .overflow_hidden()
                         .bg(theme.colors.border)
-                        .child(
-                            div()
-                                .w(px(percent as f32))
-                                .h_full()
-                                .bg(theme.colors.accent),
-                        ),
+                        .child(div().w(px(percent as f32)).h_full().bg(theme.colors.accent)),
                 )
                 .child(
                     div()
@@ -2290,15 +2515,18 @@ impl WorkbenchView {
     fn render_assistant(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::global(cx).clone();
         let config = self.settings.config();
-        let has_key = self.assistant_has_key
-            || !self.ai_key_input.read(cx).value().trim().is_empty();
+        let has_key =
+            self.assistant_has_key || !self.ai_key_input.read(cx).value().trim().is_empty();
         let requires_key = config.ai.base_url.contains("api.deepseek.com")
             || config.ai.base_url.contains("api.openai.com");
         let missing_key = requires_key && !has_key;
         let capture_name = self
             .capture
             .current_path()
-            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
             .unwrap_or_else(|| self.i18n.t("assistant.no_capture").to_string());
         let header = div()
             .h(px(52.))
@@ -2331,16 +2559,9 @@ impl WorkbenchView {
                             })
                             .overflow_hidden()
                             .child(if missing_key {
-                                format!(
-                                    "{} · {}",
-                                    config.ai.model,
-                                    self.i18n.t("assistant.no_key")
-                                )
+                                format!("{} · {}", config.ai.model, self.i18n.t("assistant.no_key"))
                             } else {
-                                format!(
-                                    "{} · {} · MCP",
-                                    config.ai.template, config.ai.model
-                                )
+                                format!("{} · {} · MCP", config.ai.template, config.ai.model)
                             }),
                     ),
             )
@@ -2390,12 +2611,7 @@ impl WorkbenchView {
                     .text_color(theme.colors.muted_foreground)
                     .child(self.i18n.t("assistant.context_capture")),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(capture_name),
-            )
+            .child(div().flex_1().overflow_hidden().child(capture_name))
             .child(
                 div()
                     .text_size(px(9.))
@@ -2657,9 +2873,7 @@ impl WorkbenchView {
                     .on_scroll(cx.listener(|this, _, _, cx| {
                         // Never disable follow from a scroll event: GPUI also
                         // emits these for layout/content changes.
-                        if !this.assistant_follow
-                            && assistant_at_bottom(&this.assistant_scroll)
-                        {
+                        if !this.assistant_follow && assistant_at_bottom(&this.assistant_scroll) {
                             this.assistant_follow = true;
                             cx.notify();
                         }
@@ -2676,9 +2890,7 @@ impl WorkbenchView {
                     .child(
                         Scrollbar::vertical(&self.assistant_scroll)
                             .mode(ScrollbarMode::Always)
-                            .styles(|styles| {
-                                styles.thumb(|thumb| thumb.bg(theme.colors.accent))
-                            }),
+                            .styles(|styles| styles.thumb(|thumb| thumb.bg(theme.colors.accent))),
                     ),
             );
         let input = div()
@@ -2742,9 +2954,9 @@ impl WorkbenchView {
                             .primary()
                             .flex_shrink_0()
                             .label(self.i18n.t("assistant.send"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_assistant(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.send_assistant(window, cx)),
+                            ),
                     ),
             );
 
@@ -3394,11 +3606,11 @@ impl WorkbenchView {
                     ),
             );
 
-        page = page
-            .child(div())
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.open_dropped_paths(paths, cx);
-            }));
+        page =
+            page.child(div())
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                    this.open_dropped_paths(paths, cx);
+                }));
         page.into_any_element()
     }
 }
@@ -3640,6 +3852,58 @@ fn header_cell(label: &str, width: f32, right: bool) -> AnyElement {
     cell.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_packet_placeholder(
+    index: usize,
+    page: usize,
+    error: Option<&str>,
+    theme: &Theme,
+    i18n: &I18n,
+    view: WeakEntity<WorkbenchView>,
+    generation: u64,
+) -> AnyElement {
+    let failed = error.is_some();
+    let text = match error {
+        Some(error) => format!("{}: {error}", i18n.t("packets.page_failed")),
+        None => i18n.t("packets.page_loading").to_string(),
+    };
+    let mut row = div()
+        .id(("packet-placeholder", index))
+        .flex()
+        .items_center()
+        .h(px(24.))
+        .w_full()
+        .px_2()
+        .border_b_1()
+        .border_color(theme.colors.border)
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .text_color(theme.colors.muted_foreground)
+        .bg(if index % 2 == 0 {
+            theme.colors.list
+        } else {
+            theme.colors.list_even
+        });
+    if failed {
+        row = row.cursor_pointer().on_click(move |_, _window, cx| {
+            view.update(cx, |this, cx| {
+                this.retry_packet_page(page, generation, cx);
+            })
+            .ok();
+        });
+    }
+    row.child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(text),
+    )
+    .into_any_element()
+}
+
 fn render_packet_row(
     row: &FrameRow,
     index: usize,
@@ -3669,23 +3933,15 @@ fn render_packet_row(
         None => None,
     };
     let source_ip = (!row.src.is_empty()).then(|| format!("ip.src == {}", row.src));
-    let destination_ip =
-        (!row.dst.is_empty()).then(|| format!("ip.dst == {}", row.dst));
-    let source_endpoint = source_ip.as_ref().and_then(|filter| {
-        Some((
-            filter,
-            row.src_port?,
-            transport?,
-        ))
-    }).map(|(filter, port, transport)| {
-        format!("{filter} && {transport}.srcport == {port}")
-    });
+    let destination_ip = (!row.dst.is_empty()).then(|| format!("ip.dst == {}", row.dst));
+    let source_endpoint = source_ip
+        .as_ref()
+        .and_then(|filter| Some((filter, row.src_port?, transport?)))
+        .map(|(filter, port, transport)| format!("{filter} && {transport}.srcport == {port}"));
     let destination_endpoint = destination_ip
         .as_ref()
         .and_then(|filter| Some((filter, row.dst_port?, transport?)))
-        .map(|(filter, port, transport)| {
-            format!("{filter} && {transport}.dstport == {port}")
-        });
+        .map(|(filter, port, transport)| format!("{filter} && {transport}.dstport == {port}"));
     let source_port = match (row.src_port, transport) {
         (Some(port), Some(transport)) => Some(format!("{transport}.srcport == {port}")),
         _ => None,
@@ -3704,8 +3960,8 @@ fn render_packet_row(
             stream_id
         )
     });
-    let protocol_filter = (!row.top_protocol.trim().is_empty())
-        .then(|| row.top_protocol.to_ascii_lowercase());
+    let protocol_filter =
+        (!row.top_protocol.trim().is_empty()).then(|| row.top_protocol.to_ascii_lowercase());
     let copy_source = (!row.src.is_empty() || row.src_port.is_some())
         .then(|| format_endpoint(&row.src, row.src_port));
     let copy_destination = (!row.dst.is_empty() || row.dst_port.is_some())
@@ -3883,17 +4139,12 @@ fn render_packet_row(
         let cs_text = copy_source.clone();
         let cd_text = copy_destination.clone();
         let ci_text = copy_info.clone();
-        let copy_submenu = move |submenu: PopupMenu,
-                                 _window: &mut Window,
-                                 _cx: &mut Context<PopupMenu>| {
-            let submenu = context_copy_item(submenu, cs_label.clone(), cs_text.clone());
-            let submenu = context_copy_item(
-                submenu,
-                cd_label.clone(),
-                cd_text.clone(),
-            );
-            context_copy_item(submenu, ci_label.clone(), ci_text.clone())
-        };
+        let copy_submenu =
+            move |submenu: PopupMenu, _window: &mut Window, _cx: &mut Context<PopupMenu>| {
+                let submenu = context_copy_item(submenu, cs_label.clone(), cs_text.clone());
+                let submenu = context_copy_item(submenu, cd_label.clone(), cd_text.clone());
+                context_copy_item(submenu, ci_label.clone(), ci_text.clone())
+            };
         menu = menu.submenu(copy_group_label.clone(), window, cx, copy_submenu);
         menu
     });

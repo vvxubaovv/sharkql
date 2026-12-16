@@ -36,6 +36,8 @@ pub struct AppConfig {
     pub tshark_path: Option<String>,
     /// Directory for parsed DuckDB capture caches. None = default location.
     pub cache_dir: Option<String>,
+    /// Recently applied display filters, newest first.
+    pub filter_history: Vec<String>,
     pub ai: AiConfig,
 }
 
@@ -46,6 +48,7 @@ impl Default for AppConfig {
             theme: "dark".into(),
             tshark_path: None,
             cache_dir: None,
+            filter_history: Vec::new(),
             ai: AiConfig::default(),
         }
     }
@@ -107,6 +110,23 @@ impl SettingsStore {
         self.config.lock().cache_dir = path
             .map(|path| path.trim().to_string())
             .filter(|path| !path.is_empty());
+        self.save()
+    }
+
+    pub fn filter_history(&self) -> Vec<String> {
+        self.config.lock().filter_history.clone()
+    }
+
+    pub fn set_filter_history(&self, history: Vec<String>) -> Result<()> {
+        {
+            let mut config = self.config.lock();
+            config.filter_history = history
+                .into_iter()
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .take(12)
+                .collect();
+        }
         self.save()
     }
 

@@ -1,6 +1,6 @@
 //! tshark discovery, EK import, and the capture facade.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +24,15 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const EXTERNAL_CANDIDATE_LIMIT: u64 = 20_000;
+
+fn external_candidate_limit() -> u64 {
+    std::env::var("SHARKQL_EXTERNAL_CANDIDATE_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(EXTERNAL_CANDIDATE_LIMIT)
+}
 
 #[derive(Clone, Debug)]
 pub struct ImportOutcome {
@@ -219,6 +228,125 @@ impl Dissector {
             ));
         }
         Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    /// Evaluate any tshark-supported display filter against a pcapng file and
+    /// return the 1-based frame numbers that matched.
+    pub fn filter_frame_numbers(&self, pcap: &Path, filter: &str) -> Result<Vec<u64>> {
+        let tshark = self
+            .path
+            .as_deref()
+            .ok_or_else(|| anyhow!("tshark is not available"))?;
+        let mut command = Command::new(tshark);
+        command
+            .arg("-n")
+            .arg("-r")
+            .arg(pcap)
+            .arg("-Y")
+            .arg(filter)
+            .arg("-T")
+            .arg("fields")
+            .arg("-e")
+            .arg("frame.number")
+            // Field filters such as mysql.thread_id can depend on TCP
+            // reassembly; use the normal dissector defaults for this pass.
+            .arg("-o")
+            .arg("tcp.desegment_tcp_streams:TRUE")
+            .arg("-o")
+            .arg("ip.defragment:TRUE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("spawn {} for display filter", tshark.display()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("tshark filter stdout is unavailable"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("tshark filter stderr is unavailable"))?;
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let mut stdout = stdout;
+            let _ = stdout.read_to_end(&mut buffer);
+            buffer
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let mut stderr = stderr;
+            let _ = stderr.read_to_end(&mut buffer);
+            buffer
+        });
+
+        let status = child.wait_timeout(Duration::from_secs(60))?;
+        let timed_out = status.is_none();
+        if timed_out {
+            let _ = child.kill();
+        }
+        let status = match status {
+            Some(status) => status,
+            None => child.wait()?,
+        };
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+        if timed_out {
+            return Err(anyhow!("tshark display filter timed out after 60s"));
+        }
+        let mut frames = Vec::new();
+        for line in String::from_utf8_lossy(&stdout).lines() {
+            for value in line.split(',') {
+                let value = value.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                if let Ok(frame) = value.parse::<u64>() {
+                    frames.push(frame);
+                }
+            }
+        }
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr);
+            let lower = stderr_text.to_ascii_lowercase();
+            let invalid_filter = [
+                "invalid filter",
+                "not a valid",
+                "syntax error",
+                "was not found",
+                "invalid protocol",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+            if invalid_filter {
+                return Err(anyhow!(
+                    "tshark display filter failed ({}): {}",
+                    status.code().unwrap_or(-1),
+                    diagnostic_summary(&stderr_text)
+                ));
+            }
+            // A truncated trailing packet makes tshark exit non-zero after
+            // processing the readable prefix. Keep those matches.
+            if !frames.is_empty() || stderr_looks_damaged(&stderr_text) {
+                log::warn!(
+                    "tshark display filter exited {} after matching {} frames: {}",
+                    status.code().unwrap_or(-1),
+                    frames.len(),
+                    diagnostic_summary(&stderr_text)
+                );
+                return Ok(frames);
+            }
+            return Err(anyhow!(
+                "tshark display filter failed ({}): {}",
+                status.code().unwrap_or(-1),
+                diagnostic_summary(&stderr_text)
+            ));
+        }
+        Ok(frames)
     }
 
     pub fn import_file(
@@ -500,6 +628,102 @@ fn stderr_looks_damaged(stderr_text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Classify a conservative subset of tshark display filters that can be
+/// pre-narrowed by a single protocol. Anything with OR/NOT, grouping, mixed
+/// protocol fields, or negative operators goes straight to the source capture.
+fn simple_external_protocol(filter: &str) -> Option<String> {
+    let chars: Vec<char> = filter.chars().collect();
+    let mut index = 0usize;
+    let mut prefixes = HashSet::new();
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == '\\' {
+                    index += 2;
+                    continue;
+                }
+                if chars[index] == quote {
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '!' || ch == '(' || ch == ')' || ch == '|' {
+            return None;
+        }
+        if ch == '&' {
+            if index + 1 < chars.len() && chars[index + 1] == '&' {
+                index += 2;
+                continue;
+            }
+            return None;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric()
+                    || chars[index] == '.'
+                    || chars[index] == '_')
+            {
+                index += 1;
+            }
+            let token: String = chars[start..index]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if matches!(
+                token.as_str(),
+                "and"
+                    | "contains"
+                    | "matches"
+                    | "in"
+                    | "true"
+                    | "false"
+                    | "eq"
+                    | "gt"
+                    | "lt"
+                    | "ge"
+                    | "le"
+            ) {
+                continue;
+            }
+            if matches!(token.as_str(), "or" | "not" | "ne" | "xor" | "all" | "any") {
+                return None;
+            }
+            let prefix = token
+                .split('.')
+                .next()
+                .filter(|prefix| !prefix.is_empty())?;
+            prefixes.insert(prefix.to_string());
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            // Skip numeric/IP/hex literals so its characters are not treated
+            // as field names.
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric()
+                    || matches!(chars[index], '.' | ':' | 'x' | 'X'))
+            {
+                index += 1;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    if prefixes.len() == 1 {
+        prefixes.into_iter().next()
+    } else {
+        None
+    }
+}
+
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -543,6 +767,120 @@ impl CaptureManager {
             current: parking_lot::Mutex::new(None),
             importing: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn query_external(
+        &self,
+        filter: &str,
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+    ) -> Result<QueryResult> {
+        let started = Instant::now();
+        let dissector = self.dissector.read().clone();
+        if dissector.path().is_none() {
+            return Err(anyhow!(
+                "{}",
+                dissector.error().unwrap_or("tshark is not available")
+            ));
+        }
+        if self.importing.load(Ordering::SeqCst) {
+            return Err(anyhow!("capture is still importing"));
+        }
+        let source = self
+            .current
+            .lock()
+            .clone()
+            .ok_or_else(|| anyhow!("no capture is open"))?;
+
+        // Simple positive filters on one protocol can first be narrowed in
+        // DuckDB. Small candidate sets are exported to a temporary pcapng;
+        // large or complex ones are evaluated directly on the source file.
+        let mut temp_path: Option<tempfile::TempPath> = None;
+        let mut temp_frame_nos: Option<Vec<i64>> = None;
+        let candidate_limit = external_candidate_limit();
+        if let Some(protocol) = simple_external_protocol(filter) {
+            let count = self.store.count_protocol(&protocol)?;
+            if count > 0 && count <= candidate_limit {
+                match tempfile::Builder::new()
+                    .prefix("sharkql-candidates-")
+                    .suffix(".pcapng")
+                    .tempfile()
+                {
+                    Ok(file) => {
+                        let path = file.into_temp_path();
+                        let mut frame_nos = Vec::new();
+                        match self.store.write_protocol_pcapng(
+                            path.as_ref(),
+                            &protocol,
+                            &mut frame_nos,
+                        ) {
+                            Ok(()) => {
+                                log::info!(
+                                    "external filter uses {} candidate frames for protocol `{protocol}` (limit {candidate_limit})",
+                                    frame_nos.len(),
+                                );
+                                temp_path = Some(path);
+                                temp_frame_nos = Some(frame_nos);
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "build candidate pcapng for `{protocol}` failed: {error}; using source capture"
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "create candidate pcapng for `{protocol}` failed: {error}; using source capture"
+                        );
+                    }
+                }
+            }
+        }
+
+        let matches = if let Some(path) = temp_path.as_ref() {
+            dissector.filter_frame_numbers(path, filter)?
+        } else {
+            if !source.is_file() {
+                return Err(anyhow!(
+                    "original capture file is missing ({}); reopen it to use tshark-only display fields",
+                    source.display()
+                ));
+            }
+            // db frame_no is the tshark frame number (falling back to import
+            // order only when a source is malformed), so tshark's matched
+            // frame numbers can be intersected directly with stored rows.
+            dissector.filter_frame_numbers(&source, filter)?
+        };
+        let mut seen = HashSet::new();
+        let mut frame_nos = Vec::new();
+        if let Some(mapping) = temp_frame_nos {
+            for matched in matches {
+                if let Some(frame_no) = mapping.get(matched.saturating_sub(1) as usize) {
+                    if seen.insert(*frame_no) {
+                        frame_nos.push(*frame_no);
+                    }
+                }
+            }
+        } else {
+            for matched in matches {
+                if let Ok(frame_no) = i64::try_from(matched) {
+                    if seen.insert(frame_no) {
+                        frame_nos.push(frame_no);
+                    }
+                }
+            }
+        }
+        let mut result = self.store.query_external(
+            &frame_nos,
+            offset,
+            limit,
+            sort,
+            filter,
+        )?;
+        result.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(result)
     }
 
     fn cache_path(&self, source: &Path) -> PathBuf {
@@ -718,11 +1056,7 @@ impl sharkql_api::CaptureApi for CaptureManager {
     }
 
     fn query(&self, filter: &str, offset: usize, limit: usize) -> Result<QueryResult> {
-        let compiled = self
-            .filter
-            .compile(filter)
-            .map_err(|error| anyhow!(error.to_string()))?;
-        self.store.query(&compiled, offset, limit)
+        self.query_sorted(filter, offset, limit, None)
     }
 
     fn query_sorted(
@@ -732,11 +1066,10 @@ impl sharkql_api::CaptureApi for CaptureManager {
         limit: usize,
         sort: Option<PacketSort>,
     ) -> Result<QueryResult> {
-        let compiled = self
-            .filter
-            .compile(filter)
-            .map_err(|error| anyhow!(error.to_string()))?;
-        self.store.query_sorted(&compiled, offset, limit, sort)
+        match self.filter.compile(filter) {
+            Ok(compiled) => self.store.query_sorted(&compiled, offset, limit, sort),
+            Err(_) => self.query_external(filter, offset, limit, sort),
+        }
     }
 
     fn detail(&self, frame_no: i64) -> Result<FrameDetail> {
@@ -781,11 +1114,10 @@ impl sharkql_api::CaptureApi for CaptureManager {
     }
 
     fn filter_sql(&self, filter: &str) -> Result<String> {
-        let compiled = self
-            .filter
-            .compile(filter)
-            .map_err(|error| anyhow!(error.to_string()))?;
-        Ok(compiled.preview_sql("frames", 1000))
+        match self.filter.compile(filter) {
+            Ok(compiled) => Ok(compiled.preview_sql("frames", 1000)),
+            Err(_) => Ok(format!("-- tshark external filter: {filter}")),
+        }
     }
 
     fn exact_detail(&self, frame_no: i64) -> Result<ExactDetail> {
@@ -836,7 +1168,7 @@ impl sharkql_api::CaptureApi for CaptureManager {
     }
 }
 
-fn pcap_linktype(encap_type: u16) -> u32 {
+pub(crate) fn pcap_linktype(encap_type: u16) -> u32 {
     match encap_type {
         // WTAP_ENCAP_NULL (loopback) -> LINKTYPE_NULL.
         15 => 0,
@@ -937,5 +1269,51 @@ impl sharkql_kernel::Plugin for CapturePlugin {
         let manager = CaptureManager::new(dissector, store, filter, settings);
         ctx.provide(sharkql_api::services::CAPTURES, Captures(manager))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::simple_external_protocol;
+
+    #[test]
+    fn simple_mysql_field_filters_use_mysql_candidates() {
+        assert_eq!(
+            simple_external_protocol("mysql.thread_id == 1"),
+            Some("mysql".into())
+        );
+        assert_eq!(
+            simple_external_protocol(
+                "mysql.thread_id == 1 && mysql.command == 3 and mysql.server_greeting"
+            ),
+            Some("mysql".into())
+        );
+        assert_eq!(simple_external_protocol("mysql"), Some("mysql".into()));
+    }
+
+    #[test]
+    fn complex_filters_go_to_the_source_capture() {
+        assert_eq!(
+            simple_external_protocol("mysql.thread_id == 1 || tcp.port == 3306"),
+            None
+        );
+        assert_eq!(simple_external_protocol("!(mysql.thread_id == 1)"), None);
+        assert_eq!(simple_external_protocol("mysql.thread_id != 1"), None);
+        assert_eq!(
+            simple_external_protocol("tcp.port == 3306 && mysql.thread_id == 1"),
+            None
+        );
+        assert_eq!(
+            simple_external_protocol("mysql.thread_id == 1 && frame.number > 10"),
+            None
+        );
+    }
+
+    #[test]
+    fn quoted_operators_are_ignored() {
+        assert_eq!(
+            simple_external_protocol("mysql.query contains \"a||b\""),
+            Some("mysql".into())
+        );
     }
 }

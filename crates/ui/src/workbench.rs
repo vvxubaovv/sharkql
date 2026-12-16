@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::button::*;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -207,6 +207,10 @@ pub struct WorkbenchView {
     capture: std::sync::Arc<dyn sharkql_api::CaptureApi>,
     i18n: Rc<I18n>,
     filter_input: Entity<InputState>,
+    filter_history: Vec<String>,
+    filter_history_open: bool,
+    filter_suggestions_suppressed: bool,
+    _filter_subscription: Option<gpui_kit::Subscription>,
     ai_base_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
     ai_rounds_input: Entity<InputState>,
@@ -217,6 +221,8 @@ pub struct WorkbenchView {
     total: u64,
     filtered: u64,
     query_ms: u64,
+    querying: bool,
+    query_generation: u64,
     sort: Option<PacketSort>,
     pending_filter: Option<String>,
     pending_tshark_path: Option<String>,
@@ -273,6 +279,7 @@ impl WorkbenchView {
             .require::<std::sync::Arc<SettingsStore>>("settings.store")
             .expect("settings plugin must be active");
         let settings = (*settings).clone();
+        let filter_history = settings.filter_history();
         let captures = ctx
             .require::<Captures>(sharkql_api::services::CAPTURES)
             .expect("capture plugin must be active");
@@ -288,6 +295,22 @@ impl WorkbenchView {
         };
         let filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n.t("filter.placeholder")));
+        let filter_subscription = cx.subscribe(
+            &filter_input,
+            |this: &mut WorkbenchView, _input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.filter_suggestions_suppressed = false;
+                    this.filter_history_open = false;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    if !shift {
+                        this.apply_filter(cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         let ai_base_input =
             cx.new(|cx| InputState::new(window, cx).default_value(config.ai.base_url.clone()));
         let ai_model_input =
@@ -335,6 +358,10 @@ impl WorkbenchView {
             capture: captures.0.clone(),
             i18n,
             filter_input,
+            filter_history,
+            filter_history_open: false,
+            filter_suggestions_suppressed: false,
+            _filter_subscription: Some(filter_subscription),
             ai_base_input,
             ai_model_input,
             ai_rounds_input,
@@ -345,6 +372,8 @@ impl WorkbenchView {
             total: 0,
             filtered: 0,
             query_ms: 0,
+            querying: false,
+            query_generation: 0,
             sort: None,
             pending_filter: None,
             pending_tshark_path: None,
@@ -430,6 +459,8 @@ impl WorkbenchView {
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.query_generation = self.query_generation.saturating_add(1);
+        self.querying = false;
         self.error = None;
         self.warning = None;
         self.screen = Screen::Main;
@@ -523,16 +554,49 @@ impl WorkbenchView {
         self.start_query(cx);
     }
 
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_history_open = false;
+        self.filter_suggestions_suppressed = true;
+        self.start_query(cx);
+    }
+
+    fn remember_filter_history(&mut self, filter: &str) {
+        let trimmed = filter.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let unchanged = self
+            .filter_history
+            .first()
+            .map(|item| item == trimmed)
+            .unwrap_or(false);
+        if unchanged {
+            return;
+        }
+        self.filter_history.retain(|item| item != trimmed);
+        self.filter_history.insert(0, trimmed.to_string());
+        self.filter_history.truncate(12);
+        if let Err(error) = self.settings.set_filter_history(self.filter_history.clone()) {
+            log::warn!("save filter history: {error}");
+        }
+    }
+
     fn start_query(&mut self, cx: &mut Context<Self>) {
         if self.importing {
+            self.querying = false;
             return;
         }
         if self.capture.current_path().is_none() {
+            self.querying = false;
             self.error = Some(self.i18n.t("error.no_capture").to_string());
             cx.notify();
             return;
         }
         let query = self.filter_input.read(cx).value().to_string();
+        let query_for_history = query.clone();
+        self.query_generation = self.query_generation.saturating_add(1);
+        let generation = self.query_generation;
+        self.querying = true;
         let capture = self.capture.clone();
         let sort = self.sort;
         let preview = self.capture.filter_sql(&query).ok();
@@ -541,6 +605,10 @@ impl WorkbenchView {
                 .background_spawn(async move { capture.query_sorted(&query, 0, 20_000, sort) })
                 .await;
             this.update(cx, |this, cx| {
+                if this.query_generation != generation {
+                    return;
+                }
+                this.querying = false;
                 match result {
                     Ok(result) => {
                         this.rows = Rc::new(result.rows);
@@ -557,6 +625,7 @@ impl WorkbenchView {
                         this.exact_error = None;
                         this.collapsed_exact.clear();
                         this.selected_exact = None;
+                        this.remember_filter_history(&query_for_history);
                         if let Some(target) = this.pending_select_frame.take() {
                             if let Some(index) =
                                 this.rows.iter().position(|row| row.frame_no == target)
@@ -582,6 +651,8 @@ impl WorkbenchView {
         self.filter_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+        self.filter_history_open = false;
+        self.filter_suggestions_suppressed = false;
         self.start_query(cx);
     }
 
@@ -952,6 +1023,8 @@ impl WorkbenchView {
     }
 
     fn close_capture(&mut self, cx: &mut Context<Self>) {
+        self.query_generation = self.query_generation.saturating_add(1);
+        self.querying = false;
         if let Err(error) = self.capture.close() {
             self.error = Some(error.to_string());
         } else {
@@ -1063,6 +1136,11 @@ impl WorkbenchView {
 
     fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
+        let subtitle = self
+            .capture
+            .current_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| self.i18n.t("app.subtitle").to_string());
         div()
             .h(px(52.))
             .flex()
@@ -1089,6 +1167,8 @@ impl WorkbenchView {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w(px(0.))
+                    .max_w(px(620.))
                     .child(
                         div()
                             .text_size(px(15.))
@@ -1099,7 +1179,10 @@ impl WorkbenchView {
                         div()
                             .text_size(px(10.))
                             .text_color(theme.colors.muted_foreground)
-                            .child(self.i18n.t("app.subtitle")),
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(subtitle),
                     ),
             )
             .child(div().flex_1())
@@ -1133,9 +1216,172 @@ impl WorkbenchView {
             )
     }
 
+    fn render_filter_history(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::global(cx).clone();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(6.))
+            .bg(theme.colors.list)
+            .border_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_size(px(9.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(self.i18n.t("filter.history")),
+            );
+        if self.filter_history.is_empty() {
+            panel = panel.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(11.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(self.i18n.t("filter.history_empty")),
+            );
+        } else {
+            for (index, entry) in self.filter_history.iter().enumerate() {
+                let apply_text = entry.clone();
+                let delete_text = entry.clone();
+                panel = panel.child(
+                    div()
+                        .id(("filter-history-row", index))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.filter_input.update(cx, |state, cx| {
+                                state.set_value(apply_text.clone(), window, cx);
+                                state.focus(window, cx);
+                            });
+                            this.filter_history_open = false;
+                            this.apply_filter(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(11.))
+                                .child(entry.clone()),
+                        )
+                        .child(
+                            Button::new(("filter-history-delete", index))
+                                .compact()
+                                .outline()
+                                .label("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.filter_history.retain(|item| item != &delete_text);
+                                    if let Err(error) = this
+                                        .settings
+                                        .set_filter_history(this.filter_history.clone())
+                                    {
+                                        log::warn!("save filter history: {error}");
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
+        panel
+            .id("filter-history-panel")
+            .max_h(px(210.))
+            .overflow_y_scroll()
+            .into_any_element()
+    }
+
+    fn render_filter_suggestions(
+        &self,
+        input: &str,
+        suggestions: &[crate::filter_hints::FilterSuggestion],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::global(cx).clone();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(6.))
+            .bg(theme.colors.list)
+            .border_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_size(px(9.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(self.i18n.t("filter.suggestions")),
+            );
+        for (index, suggestion) in suggestions.iter().enumerate() {
+            let insert = suggestion.insert.clone();
+            let namespace = suggestion.namespace;
+            let current = input.to_string();
+            let detail = suggestion.detail.clone();
+            panel = panel.child(
+                div()
+                    .id(("filter-suggestion-row", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let value = crate::filter_hints::apply_suggestion(
+                            &current, &insert, namespace,
+                        );
+                        this.filter_input.update(cx, |state, cx| {
+                            state.set_value(value.clone(), window, cx);
+                            state.focus(window, cx);
+                        });
+                        this.filter_history_open = false;
+                        this.filter_suggestions_suppressed = !namespace;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(11.))
+                            .text_color(theme.colors.accent)
+                            .child(suggestion.label.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme.colors.muted_foreground)
+                            .child(detail),
+                    ),
+            );
+        }
+        panel.into_any_element()
+    }
+
     fn render_filterbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::global(cx);
-        div()
+        let theme = Theme::global(cx).clone();
+        let filter_value = self.filter_input.read(cx).value().to_string();
+        let suggestions = if !self.filter_suggestions_suppressed && !self.filter_history_open {
+            crate::filter_hints::suggestions(&filter_value)
+        } else {
+            Vec::new()
+        };
+        let mut bar = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -1156,10 +1402,21 @@ impl WorkbenchView {
                             .child(Input::new(&self.filter_input).w_full()),
                     )
                     .child(
+                        Button::new("filter-history")
+                            .compact()
+                            .outline()
+                            .label(format!("{} ▾", self.i18n.t("filter.history")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter_history_open = !this.filter_history_open;
+                                this.filter_suggestions_suppressed = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("apply")
                             .primary()
                             .label(self.i18n.t("action.apply"))
-                            .on_click(cx.listener(|this, _, _window, cx| this.start_query(cx))),
+                            .on_click(cx.listener(|this, _, _window, cx| this.apply_filter(cx))),
                     )
                     .child(
                         Button::new("clear")
@@ -1169,94 +1426,119 @@ impl WorkbenchView {
                                 cx.listener(|this, _, window, cx| this.clear_filter(window, cx)),
                             ),
                     ),
-            )
-            .child(
+            );
+        if self.filter_history_open {
+            bar = bar.child(self.render_filter_history(cx));
+        } else if !suggestions.is_empty() {
+            bar = bar.child(self.render_filter_suggestions(&filter_value, &suggestions, cx));
+        }
+        bar.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .text_color(theme.colors.muted_foreground)
+                        .child(self.i18n.t("filter.hint")),
+                )
+                .child(div().flex_1())
+                .when(self.importing, |el| {
+                    el.child(
+                        div()
+                            .text_color(theme.colors.accent)
+                            .child(self.import_label()),
+                    )
+                })
+                .when(self.querying && !self.importing, |el| {
+                    el.child(
+                        div()
+                            .text_color(theme.colors.accent)
+                            .child(self.i18n.t("status.querying")),
+                    )
+                })
+                .when(!self.importing && !self.querying && self.total > 0, |el| {
+                    el.child(
+                        div()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(format!(
+                                "{} {} / {} 路 {} ms",
+                                self.i18n.t("status.filtered"),
+                                self.filtered,
+                                self.total,
+                                self.query_ms
+                            )),
+                    )
+                }),
+        )
+        .when_some(self.error.clone(), |el, error| {
+            el.child(
                 div()
+                    .text_size(px(11.))
+                    .text_color(theme.colors.danger)
+                    .child(error),
+            )
+        })
+        .when_some(self.warning.clone(), |el, warning| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.colors.warning)
+                    .child(format!("{}: {warning}", self.i18n.t("import.warning"))),
+            )
+        })
+        .when_some(self.sql_preview.clone(), |el, preview| {
+            let copy_text = preview.clone();
+            let (preview_label, preview_text) = if let Some(rest) =
+                preview.strip_prefix("-- tshark external filter: ")
+            {
+                (
+                    self.i18n.t("query.external").to_string(),
+                    rest.to_string(),
+                )
+            } else {
+                (
+                    self.i18n.t("query.preview").to_string(),
+                    preview.clone(),
+                )
+            };
+            el.child(
+                div()
+                    .p_2()
+                    .rounded(px(4.))
+                    .bg(theme.colors.list)
+                    .border_1()
+                    .border_color(theme.colors.border)
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(px(11.))
                     .child(
                         div()
+                            .flex_1()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.))
                             .text_color(theme.colors.muted_foreground)
-                            .child(self.i18n.t("filter.hint")),
+                            .child(format!("{preview_label}: {preview_text}")),
                     )
-                    .child(div().flex_1())
-                    .when(self.importing, |el| {
-                        el.child(
-                            div()
-                                .text_color(theme.colors.accent)
-                                .child(self.import_label()),
-                        )
-                    })
-                    .when(!self.importing && self.total > 0, |el| {
-                        el.child(
-                            div()
-                                .text_color(theme.colors.muted_foreground)
-                                .child(format!(
-                                    "{} {} / {} · {} ms",
-                                    self.i18n.t("status.filtered"),
-                                    self.filtered,
-                                    "{} {} / {} · {} ms",
-                                    self.query_ms
-                                )),
-                        )
-                    }),
+                    .child(
+                        Button::new("copy-sql")
+                            .outline()
+                            .label(if self.sql_copied {
+                                self.i18n.t("action.copied")
+                            } else {
+                                self.i18n.t("action.copy")
+                            })
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.clone(),
+                                ));
+                                this.sql_copied = true;
+                                cx.notify();
+                            })),
+                    ),
             )
-            .when_some(self.error.clone(), |el, error| {
-                el.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme.colors.danger)
-                        .child(error),
-                )
-            })
-            .when_some(self.warning.clone(), |el, warning| {
-                el.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme.colors.warning)
-                        .child(format!("{}: {warning}", self.i18n.t("import.warning"))),
-                )
-            })
-            .when_some(self.sql_preview.clone(), |el, preview| {
-                let copy_text = preview.clone();
-                el.child(
-                    div()
-                        .p_2()
-                        .rounded(px(4.))
-                        .bg(theme.colors.list)
-                        .border_1()
-                        .border_color(theme.colors.border)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(px(10.))
-                                .text_color(theme.colors.muted_foreground)
-                                .child(format!("{}: {preview}", self.i18n.t("query.preview"))),
-                        )
-                        .child(
-                            Button::new("copy-sql")
-                                .outline()
-                                .label(if self.sql_copied {
-                                    self.i18n.t("action.copied")
-                                } else {
-                                    self.i18n.t("action.copy")
-                                })
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_text.clone(),
-                                    ));
-                                    this.sql_copied = true;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+        })
     }
 
     fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {

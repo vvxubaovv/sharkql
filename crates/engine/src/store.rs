@@ -4,6 +4,9 @@
 //! queries are serialized, which is enough for a file-import-first milestone;
 //! the background read pool from the design lands with multi-capture support.
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -288,6 +291,187 @@ impl Store {
             elapsed_ms: started.elapsed().as_millis() as u64,
             sql: rows_sql,
         })
+    }
+
+    /// Query rows whose frame numbers were selected by an external
+    /// (tshark-backed) display filter.
+    pub fn query_external(
+        &self,
+        frame_nos: &[i64],
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+        filter: &str,
+    ) -> Result<QueryResult> {
+        let started = Instant::now();
+        let mut guard = self.connection.lock();
+        let connection = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+
+        connection.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS sharkql_filter_matches(frame_no BIGINT);\
+             DELETE FROM sharkql_filter_matches;",
+        )?;
+        if !frame_nos.is_empty() {
+            {
+                let mut appender = connection.appender("sharkql_filter_matches")?;
+                for frame_no in frame_nos {
+                    appender.append_row(appender_params_from_iter([
+                        Value::BigInt(*frame_no),
+                    ]))?;
+                }
+                appender.flush()?;
+            }
+        }
+
+        let total: i64 =
+            connection.query_row("SELECT count(*) FROM frames", [], |row| row.get(0))?;
+        let filtered: i64 = connection.query_row(
+            "SELECT count(*) FROM frames f \
+             JOIN sharkql_filter_matches m ON f.frame_no = m.frame_no",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let sort_sql = sort_sql(sort, "f.");
+        let rows_sql = format!(
+            "SELECT f.frame_no, f.ts_epoch_ns, f.ts_rel_ns, f.frame_len, \
+             COALESCE(octet_length(f.raw), 0) AS cap_len, f.protocols, f.top_protocol, \
+             f.ip_src, f.ip_dst, f.src_port, f.dst_port, f.info, f.tcp_stream, f.udp_stream \
+             FROM frames f JOIN sharkql_filter_matches m ON f.frame_no = m.frame_no \
+             ORDER BY {sort_sql} LIMIT ? OFFSET ?"
+        );
+        let mut params = vec![
+            Value::BigInt(limit as i64),
+            Value::BigInt(offset as i64),
+        ];
+        let mut statement = connection.prepare(&rows_sql)?;
+        let mut rows = statement.query(params_from_iter(params.drain(..)))?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let protocols: Option<String> = row.get(5)?;
+            let src: Option<String> = row.get(7)?;
+            let dst: Option<String> = row.get(8)?;
+            result.push(FrameRow {
+                frame_no: row.get(0)?,
+                ts_epoch_ns: row.get(1)?,
+                ts_rel_ns: row.get(2).unwrap_or(0),
+                frame_len: row.get(3).unwrap_or(0),
+                cap_len: row.get(4).unwrap_or(0),
+                protocols: protocols.unwrap_or_default(),
+                top_protocol: row.get(6).unwrap_or_default(),
+                src: src.unwrap_or_default(),
+                dst: dst.unwrap_or_default(),
+                src_port: row.get(9).unwrap_or(None),
+                dst_port: row.get(10).unwrap_or(None),
+                info: row.get(11).unwrap_or_default(),
+                tcp_stream: row.get(12).unwrap_or(None),
+                udp_stream: row.get(13).unwrap_or(None),
+                ..FrameRow::default()
+            });
+        }
+
+        Ok(QueryResult {
+            rows: result,
+            total: total.max(0) as u64,
+            filtered: filtered.max(0) as u64,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            sql: format!("-- tshark external filter: {filter}\n{rows_sql}"),
+        })
+    }
+
+    pub fn count_protocol(&self, protocol: &str) -> Result<u64> {
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let sentinel = format!(":{protocol}:");
+        let count: i64 = connection.query_row(
+            "SELECT count(*) FROM frames WHERE contains(protocols, ?)",
+            [sentinel],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Export only frames that contain a protocol. This is used when a simple
+    /// external filter has at most 20k candidate frames.
+    pub fn write_protocol_pcapng(
+        &self,
+        path: &Path,
+        protocol: &str,
+        frame_nos: &mut Vec<i64>,
+    ) -> Result<()> {
+        frame_nos.clear();
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let sentinel = format!(":{protocol}:");
+
+        let mut interface_types = Vec::new();
+        {
+            let mut stmt = connection.prepare(
+                "SELECT DISTINCT encap_type FROM frames \
+                 WHERE contains(protocols, ?) \
+                   AND raw IS NOT NULL AND octet_length(raw) > 0 \
+                 ORDER BY encap_type",
+            )?;
+            let mut rows =
+                stmt.query(params_from_iter([Value::Text(sentinel.clone())]))?;
+            while let Some(row) = rows.next()? {
+                interface_types.push(row.get::<_, Option<i32>>(0)?.unwrap_or(1) as u16);
+            }
+        }
+        if interface_types.is_empty() {
+            return Err(anyhow!("no matching frames for protocol {protocol}"));
+        }
+
+        let mut interface_ids = HashMap::new();
+        let file = File::create(path)
+            .with_context(|| format!("create candidate pcapng {}", path.display()))?;
+        let mut out = BufWriter::new(file);
+        out.write_all(&0x0A0D_0D0Au32.to_le_bytes())?;
+        out.write_all(&28u32.to_le_bytes())?;
+        out.write_all(&0x1A2B_3C4Du32.to_le_bytes())?;
+        out.write_all(&1u16.to_le_bytes())?;
+        out.write_all(&0u16.to_le_bytes())?;
+        out.write_all(&(-1i64).to_le_bytes())?;
+        out.write_all(&28u32.to_le_bytes())?;
+        for (index, encap) in interface_types.iter().enumerate() {
+            interface_ids.insert(*encap, index as u32);
+            write_pcapng_idb(&mut out, crate::capture::pcap_linktype(*encap))?;
+        }
+
+        {
+            let mut stmt = connection.prepare(
+                "SELECT frame_no, ts_epoch_ns, encap_type, frame_len, raw \
+                 FROM frames \
+                 WHERE contains(protocols, ?) \
+                   AND raw IS NOT NULL AND octet_length(raw) > 0 \
+                 ORDER BY frame_no",
+            )?;
+            let mut rows =
+                stmt.query(params_from_iter([Value::Text(sentinel.clone())]))?;
+            while let Some(row) = rows.next()? {
+                let frame_no: i64 = row.get(0)?;
+                let ts_epoch_ns: i64 = row.get(1).unwrap_or(0);
+                let encap = row.get::<_, Option<i32>>(2)?.unwrap_or(1) as u16;
+                let frame_len = row.get::<_, Option<i32>>(3)?.unwrap_or(0).max(0) as u32;
+                let raw: Vec<u8> = row.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default();
+                if raw.is_empty() {
+                    continue;
+                }
+                let interface_id = *interface_ids
+                    .get(&encap)
+                    .ok_or_else(|| anyhow!("missing pcapng interface for encapsulation {encap}"))?;
+                write_pcapng_epb(&mut out, interface_id, ts_epoch_ns, frame_len, &raw)?;
+                frame_nos.push(frame_no);
+            }
+        }
+        out.flush()?;
+        Ok(())
     }
 
     pub fn conversations(
@@ -749,6 +933,60 @@ fn extract_payload(
             Some(l4[8..8 + payload_len].to_vec())
         }
     }
+}
+
+fn sort_sql(sort: Option<PacketSort>, prefix: &str) -> String {
+    match sort {
+        Some(sort) => {
+            let column = match sort.column {
+                PacketSortColumn::Frame => format!("{prefix}frame_no"),
+                PacketSortColumn::Time => format!("{prefix}ts_epoch_ns"),
+                PacketSortColumn::Source => format!("COALESCE({prefix}ip_src_num, 0)"),
+                PacketSortColumn::Destination => format!("COALESCE({prefix}ip_dst_num, 0)"),
+                PacketSortColumn::Protocol => format!("COALESCE({prefix}top_protocol, '')"),
+                PacketSortColumn::Length => format!("{prefix}frame_len"),
+            };
+            let direction = if sort.descending { "DESC" } else { "ASC" };
+            format!("{column} {direction}, {prefix}frame_no ASC")
+        }
+        None => format!("{prefix}frame_no ASC"),
+    }
+}
+
+fn write_pcapng_idb(out: &mut impl Write, linktype: u32) -> std::io::Result<()> {
+    out.write_all(&1u32.to_le_bytes())?;
+    out.write_all(&20u32.to_le_bytes())?;
+    out.write_all(&(linktype as u16).to_le_bytes())?;
+    out.write_all(&0u16.to_le_bytes())?;
+    out.write_all(&262_144u32.to_le_bytes())?;
+    out.write_all(&20u32.to_le_bytes())?;
+    Ok(())
+}
+
+fn write_pcapng_epb(
+    out: &mut impl Write,
+    interface_id: u32,
+    ts_epoch_ns: i64,
+    orig_len: u32,
+    data: &[u8],
+) -> std::io::Result<()> {
+    let padded_len = (data.len() + 3) & !3;
+    let total_len = 32u32 + padded_len as u32;
+    let timestamp_us = (ts_epoch_ns.max(0) as u64) / 1_000;
+    out.write_all(&6u32.to_le_bytes())?;
+    out.write_all(&total_len.to_le_bytes())?;
+    out.write_all(&interface_id.to_le_bytes())?;
+    out.write_all(&((timestamp_us >> 32) as u32).to_le_bytes())?;
+    out.write_all(&(timestamp_us as u32).to_le_bytes())?;
+    out.write_all(&(data.len() as u32).to_le_bytes())?;
+    out.write_all(&orig_len.to_le_bytes())?;
+    out.write_all(data)?;
+    let padding = padded_len - data.len();
+    if padding > 0 {
+        out.write_all(&[0u8; 3][..padding])?;
+    }
+    out.write_all(&total_len.to_le_bytes())?;
+    Ok(())
 }
 
 fn validate_readonly_sql(sql: &str) -> Result<()> {

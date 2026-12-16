@@ -3,10 +3,11 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::ClipboardItem;
+use gpui_kit::{ClipboardItem, ExternalPaths};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
@@ -249,6 +250,7 @@ pub struct WorkbenchView {
     assistant_follow: bool,
     assistant_width: f32,
     detail_width: f32,
+    detail_open: bool,
     packet_scroll: UniformListScrollHandle,
     assistant_has_key: bool,
     detail_bytes_height: f32,
@@ -395,11 +397,12 @@ impl WorkbenchView {
             follow_error: None,
             mcp_tools,
             mcp_status,
-            assistant_open: true,
+            assistant_open: false,
             assistant_scroll: ScrollHandle::new(),
             assistant_follow: true,
             assistant_width: 380.0,
             detail_width: 340.0,
+            detail_open: true,
             packet_scroll: UniformListScrollHandle::new(),
             assistant_has_key,
             detail_bytes_height: 220.0,
@@ -458,9 +461,24 @@ impl WorkbenchView {
         .detach();
     }
 
+    fn open_dropped_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let Some(path) = paths
+            .paths()
+            .iter()
+            .find(|path| path.is_file())
+            .cloned()
+        else {
+            self.error = Some(self.i18n.t("error.drop_file").to_string());
+            cx.notify();
+            return;
+        };
+        self.open_path(path, cx);
+    }
+
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.query_generation = self.query_generation.saturating_add(1);
         self.querying = false;
+        self.detail_open = true;
         self.error = None;
         self.warning = None;
         self.screen = Screen::Main;
@@ -552,6 +570,11 @@ impl WorkbenchView {
             },
         });
         self.start_query(cx);
+    }
+
+    fn toggle_detail(&mut self, cx: &mut Context<Self>) {
+        self.detail_open = !self.detail_open;
+        cx.notify();
     }
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
@@ -731,20 +754,12 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    fn selected_stream(&self) -> Option<(StreamProtocol, i64)> {
-        let row = self.selected.and_then(|index| self.rows.get(index))?;
-        if let Some(stream_id) = row.tcp_stream {
-            Some((StreamProtocol::Tcp, stream_id))
-        } else {
-            row.udp_stream
-                .map(|stream_id| (StreamProtocol::Udp, stream_id))
-        }
-    }
-
-    fn open_follow(&mut self, cx: &mut Context<Self>) {
-        let Some((protocol, stream_id)) = self.selected_stream() else {
-            return;
-        };
+    fn open_follow_for_stream(
+        &mut self,
+        protocol: StreamProtocol,
+        stream_id: i64,
+        cx: &mut Context<Self>,
+    ) {
         // Match Wireshark: the main window keeps the capture and immediately
         // narrows it to the followed stream, while the stream itself opens in
         // a separate window.
@@ -858,7 +873,7 @@ impl WorkbenchView {
                         }
                         ResizeKind::PacketDetail => {
                             this.detail_width =
-                                (state.start_value - dx).clamp(260.0, 720.0);
+                                (state.start_value - dx).clamp(180.0, 720.0);
                         }
                         ResizeKind::DetailBytes => {
                             this.detail_bytes_height =
@@ -1025,6 +1040,7 @@ impl WorkbenchView {
     fn close_capture(&mut self, cx: &mut Context<Self>) {
         self.query_generation = self.query_generation.saturating_add(1);
         self.querying = false;
+        self.detail_open = false;
         if let Err(error) = self.capture.close() {
             self.error = Some(error.to_string());
         } else {
@@ -1188,6 +1204,17 @@ impl WorkbenchView {
             .child(div().flex_1())
             .when(self.capture.current_path().is_some(), |el| {
                 el.child(
+                    Button::new("toggle-detail")
+                        .compact()
+                        .outline()
+                        .label(if self.detail_open {
+                            self.i18n.t("action.hide_detail")
+                        } else {
+                            self.i18n.t("action.detail")
+                        })
+                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_detail(cx))),
+                )
+                .child(
                     Button::new("close-capture")
                         .outline()
                         .label(self.i18n.t("action.close_capture"))
@@ -1550,15 +1577,18 @@ impl WorkbenchView {
         let body = if welcome {
             self.render_welcome(cx)
         } else {
-            div()
+            let mut area = div()
                 .flex()
                 .flex_1()
                 .h_full()
                 .min_h(px(0.))
-                .child(self.render_packet_list(cx))
-                .child(self.render_resize_handle(ResizeKind::PacketDetail, cx))
-                .child(self.render_detail(cx))
-                .into_any_element()
+                .child(self.render_packet_list(cx));
+            if self.detail_open {
+                area = area
+                    .child(self.render_resize_handle(ResizeKind::PacketDetail, cx))
+                    .child(self.render_detail(cx));
+            }
+            area.into_any_element()
         };
         let filterbar = self.render_filterbar(cx);
 
@@ -1568,7 +1598,10 @@ impl WorkbenchView {
             .flex_col()
             .bg(background)
             .text_color(foreground)
-            .child(self.render_topbar(cx));
+            .child(self.render_topbar(cx))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.open_dropped_paths(paths, cx);
+            }));
 
         if self.assistant_open {
             let left = div()
@@ -1688,6 +1721,7 @@ impl WorkbenchView {
         let theme = Theme::global(cx).clone();
         let rows = self.rows.clone();
         let view = cx.entity().downgrade();
+        let i18n = self.i18n.clone();
         let selected = self.selected;
 
         div()
@@ -1785,6 +1819,7 @@ impl WorkbenchView {
                                     uniform_list("packets", rows.len(), move |range, _window, cx| {
                                         let theme = Theme::global(cx);
                                         let view = view.clone();
+                                        let i18n = i18n.clone();
                                         range
                                             .map(|index| {
                                                 render_packet_row(
@@ -1792,6 +1827,7 @@ impl WorkbenchView {
                                                     index,
                                                     selected == Some(index),
                                                     theme,
+                                                    &i18n,
                                                     view.clone(),
                                                 )
                                             })
@@ -1844,7 +1880,6 @@ impl WorkbenchView {
                     .border_color(theme.colors.border)
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .justify_between()
                     .child(match &self.detail {
                         Some(detail) => {
                             let mode = if self.exact.is_some() {
@@ -1857,18 +1892,6 @@ impl WorkbenchView {
                             format!("{} {}{mode}", self.i18n.t("detail.frame"), detail.frame_no)
                         }
                         None => self.i18n.t("detail.title").to_string(),
-                    })
-                    .when_some(self.selected_stream(), |el, (protocol, _stream)| {
-                        let label = match protocol {
-                            StreamProtocol::Tcp => self.i18n.t("action.follow_tcp"),
-                            StreamProtocol::Udp => self.i18n.t("action.follow_udp"),
-                        };
-                        el.child(
-                            Button::new("follow-stream")
-                                .outline()
-                                .label(label)
-                                .on_click(cx.listener(|this, _, _window, cx| this.open_follow(cx))),
-                        )
                     }),
             );
 
@@ -2342,17 +2365,6 @@ impl WorkbenchView {
                             .label(self.i18n.t("assistant.new_chat"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.new_assistant_chat(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("assistant-settings")
-                            .compact()
-                            .outline()
-                            .label(self.i18n.t("action.settings"))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.screen = Screen::Settings;
-                                this.settings_status = None;
-                                cx.notify();
                             })),
                     )
                     .child(
@@ -2943,22 +2955,41 @@ impl WorkbenchView {
                                 div()
                                     .flex()
                                     .gap_2()
-                                    .child(Button::new("zh").outline().label("简体中文").on_click(
-                                        cx.listener(|this, _, w, cx| {
-                                            this.i18n.set_language(Language::ZhCn);
-                                            let _ = this.settings.set_language("zh-CN");
-                                            this.refresh_placeholders(w, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(Button::new("en").outline().label("English").on_click(
-                                        cx.listener(|this, _, w, cx| {
-                                            this.i18n.set_language(Language::EnUs);
-                                            let _ = this.settings.set_language("en-US");
-                                            this.refresh_placeholders(w, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
+                                    .child({
+                                        let selected =
+                                            self.i18n.language() == Language::ZhCn;
+                                        let button = if selected {
+                                            Button::new("zh").primary()
+                                        } else {
+                                            Button::new("zh").outline()
+                                        };
+                                        button
+                                            .toggled(selected)
+                                            .label("简体中文")
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.i18n.set_language(Language::ZhCn);
+                                                let _ = this.settings.set_language("zh-CN");
+                                                this.refresh_placeholders(w, cx);
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child({
+                                        let selected =
+                                            self.i18n.language() == Language::EnUs;
+                                        let button = if selected {
+                                            Button::new("en").primary()
+                                        } else {
+                                            Button::new("en").outline()
+                                        };
+                                        button.toggled(selected).label("English").on_click(
+                                            cx.listener(|this, _, w, cx| {
+                                                this.i18n.set_language(Language::EnUs);
+                                                let _ = this.settings.set_language("en-US");
+                                                this.refresh_placeholders(w, cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })
                                     .into_any_element(),
                             ))
                             .child(row(
@@ -2967,16 +2998,32 @@ impl WorkbenchView {
                                     .flex()
                                     .gap_2()
                                     .child(
-                                        Button::new("dark")
-                                            .outline()
+                                        {
+                                            let selected =
+                                                matches!(self.theme_mode, ThemeMode::Dark);
+                                            let button = if selected {
+                                                Button::new("dark").primary()
+                                            } else {
+                                                Button::new("dark").outline()
+                                            };
+                                            button.toggled(selected)
+                                        }
                                             .label(self.i18n.t("settings.dark"))
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.set_theme(ThemeMode::Dark, w, cx)
                                             })),
                                     )
                                     .child(
-                                        Button::new("light")
-                                            .outline()
+                                        {
+                                            let selected =
+                                                matches!(self.theme_mode, ThemeMode::Light);
+                                            let button = if selected {
+                                                Button::new("light").primary()
+                                            } else {
+                                                Button::new("light").outline()
+                                            };
+                                            button.toggled(selected)
+                                        }
                                             .label(self.i18n.t("settings.light"))
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.set_theme(ThemeMode::Light, w, cx)
@@ -3126,32 +3173,60 @@ impl WorkbenchView {
                                     .flex()
                                     .gap_2()
                                     .child(
-                                        Button::new("tpl-deepseek")
-                                            .outline()
+                                        {
+                                            let selected = self.ai_template == "deepseek";
+                                            let button = if selected {
+                                                Button::new("tpl-deepseek").primary()
+                                            } else {
+                                                Button::new("tpl-deepseek").outline()
+                                            };
+                                            button.toggled(selected)
+                                        }
                                             .label(self.i18n.t("ai.deepseek"))
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.choose_template("deepseek", w, cx)
                                             })),
                                     )
                                     .child(
-                                        Button::new("tpl-openai")
-                                            .outline()
+                                        {
+                                            let selected = self.ai_template == "openai";
+                                            let button = if selected {
+                                                Button::new("tpl-openai").primary()
+                                            } else {
+                                                Button::new("tpl-openai").outline()
+                                            };
+                                            button.toggled(selected)
+                                        }
                                             .label(self.i18n.t("ai.openai"))
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.choose_template("openai", w, cx)
                                             })),
                                     )
                                     .child(
-                                        Button::new("tpl-ollama")
-                                            .outline()
+                                        {
+                                            let selected = self.ai_template == "ollama";
+                                            let button = if selected {
+                                                Button::new("tpl-ollama").primary()
+                                            } else {
+                                                Button::new("tpl-ollama").outline()
+                                            };
+                                            button.toggled(selected)
+                                        }
                                             .label(self.i18n.t("ai.ollama"))
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.choose_template("ollama", w, cx)
                                             })),
                                     )
                                     .child(
-                                        Button::new("tpl-custom")
-                                            .outline()
+                                        {
+                                            let selected = self.ai_template == "custom";
+                                            let button = if selected {
+                                                Button::new("tpl-custom").primary()
+                                            } else {
+                                                Button::new("tpl-custom").outline()
+                                            };
+                                            button.toggled(selected)
+                                        }
                                             .label(self.i18n.t("ai.custom"))
                                             .on_click(cx.listener(|this, _, _w, cx| {
                                                 this.ai_template = "custom".into();
@@ -3319,7 +3394,11 @@ impl WorkbenchView {
                     ),
             );
 
-        page = page.child(div());
+        page = page
+            .child(div())
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.open_dropped_paths(paths, cx);
+            }));
         page.into_any_element()
     }
 }
@@ -3566,6 +3645,7 @@ fn render_packet_row(
     index: usize,
     selected: bool,
     theme: &Theme,
+    i18n: &I18n,
     view: WeakEntity<WorkbenchView>,
 ) -> AnyElement {
     let time = format_time(row.ts_epoch_ns);
@@ -3574,6 +3654,86 @@ fn render_packet_row(
     let protocol = row.top_protocol.to_ascii_uppercase();
     let protocol_color = protocol_color(&row.top_protocol, theme);
     let hover_bg = theme.colors.list_hover;
+
+    let stream = if let Some(stream_id) = row.tcp_stream {
+        Some((StreamProtocol::Tcp, stream_id))
+    } else {
+        row.udp_stream
+            .map(|stream_id| (StreamProtocol::Udp, stream_id))
+    };
+    let transport = match stream {
+        Some((StreamProtocol::Tcp, _)) => Some("tcp"),
+        Some((StreamProtocol::Udp, _)) => Some("udp"),
+        None if row.top_protocol.eq_ignore_ascii_case("tcp") => Some("tcp"),
+        None if row.top_protocol.eq_ignore_ascii_case("udp") => Some("udp"),
+        None => None,
+    };
+    let source_ip = (!row.src.is_empty()).then(|| format!("ip.src == {}", row.src));
+    let destination_ip =
+        (!row.dst.is_empty()).then(|| format!("ip.dst == {}", row.dst));
+    let source_endpoint = source_ip.as_ref().and_then(|filter| {
+        Some((
+            filter,
+            row.src_port?,
+            transport?,
+        ))
+    }).map(|(filter, port, transport)| {
+        format!("{filter} && {transport}.srcport == {port}")
+    });
+    let destination_endpoint = destination_ip
+        .as_ref()
+        .and_then(|filter| Some((filter, row.dst_port?, transport?)))
+        .map(|(filter, port, transport)| {
+            format!("{filter} && {transport}.dstport == {port}")
+        });
+    let source_port = match (row.src_port, transport) {
+        (Some(port), Some(transport)) => Some(format!("{transport}.srcport == {port}")),
+        _ => None,
+    };
+    let destination_port = match (row.dst_port, transport) {
+        (Some(port), Some(transport)) => Some(format!("{transport}.dstport == {port}")),
+        _ => None,
+    };
+    let stream_filter = stream.map(|(protocol, stream_id)| {
+        format!(
+            "{}stream == {}",
+            match protocol {
+                StreamProtocol::Tcp => "tcp.",
+                StreamProtocol::Udp => "udp.",
+            },
+            stream_id
+        )
+    });
+    let protocol_filter = (!row.top_protocol.trim().is_empty())
+        .then(|| row.top_protocol.to_ascii_lowercase());
+    let copy_source = (!row.src.is_empty() || row.src_port.is_some())
+        .then(|| format_endpoint(&row.src, row.src_port));
+    let copy_destination = (!row.dst.is_empty() || row.dst_port.is_some())
+        .then(|| format_endpoint(&row.dst, row.dst_port));
+    let copy_info = (!row.info.is_empty()).then(|| row.info.clone());
+
+    let follow_label = match stream {
+        Some((StreamProtocol::Udp, _)) => i18n.t("action.follow_udp"),
+        _ => i18n.t("action.follow_tcp"),
+    }
+    .to_string();
+    let source_endpoint_label = i18n.t("context.source_endpoint").to_string();
+    let destination_endpoint_label = i18n.t("context.destination_endpoint").to_string();
+    let stream_label = i18n.t("context.stream").to_string();
+    let protocol_label = i18n.t("context.protocol").to_string();
+    let source_ip_label = i18n.t("context.source_ip").to_string();
+    let destination_ip_label = i18n.t("context.destination_ip").to_string();
+    let source_port_label = i18n.t("context.source_port").to_string();
+    let destination_port_label = i18n.t("context.destination_port").to_string();
+    let copy_source_label = i18n.t("context.copy_source").to_string();
+    let copy_destination_label = i18n.t("context.copy_destination").to_string();
+    let copy_info_label = i18n.t("context.copy_info").to_string();
+    let apply_filter_label = i18n.t("context.apply_filter").to_string();
+    let copy_group_label = i18n.t("context.copy_group").to_string();
+
+    let view_for_click = view.clone();
+    let view_for_right = view.clone();
+    let view_for_menu = view;
 
     let mut element = div()
         .id(("packet", index))
@@ -3595,7 +3755,18 @@ fn render_packet_row(
         })
         .hover(move |style| style.bg(hover_bg))
         .on_click(move |_, _window, cx| {
-            view.update(cx, |this, cx| this.select(index, cx)).ok();
+            view_for_click
+                .update(cx, |this, cx| this.select(index, cx))
+                .ok();
+        })
+        .on_mouse_down(MouseButton::Right, move |_, _window, cx| {
+            view_for_right
+                .update(cx, |this, cx| {
+                    if this.selected != Some(index) {
+                        this.select(index, cx);
+                    }
+                })
+                .ok();
         });
 
     element = element
@@ -3616,7 +3787,155 @@ fn render_packet_row(
                 .child(row.info.clone()),
         );
 
+    let element = element.context_menu(move |menu, window, cx| {
+        let follow_view = view_for_menu.clone();
+        let mut menu = menu.item(
+            PopupMenuItem::new(follow_label.clone())
+                .disabled(stream.is_none())
+                .on_click(move |_, _, cx| {
+                    if let Some((protocol, stream_id)) = stream {
+                        follow_view
+                            .update(cx, |this, cx| {
+                                this.open_follow_for_stream(protocol, stream_id, cx);
+                            })
+                            .ok();
+                    }
+                }),
+        );
+        menu = menu.separator();
+        let apply_view = view_for_menu.clone();
+        let se_label = source_endpoint_label.clone();
+        let de_label = destination_endpoint_label.clone();
+        let st_label = stream_label.clone();
+        let pr_label = protocol_label.clone();
+        let si_label = source_ip_label.clone();
+        let di_label = destination_ip_label.clone();
+        let sp_label = source_port_label.clone();
+        let dp_label = destination_port_label.clone();
+        let se_filter = source_endpoint.clone();
+        let de_filter = destination_endpoint.clone();
+        let st_filter = stream_filter.clone();
+        let pr_filter = protocol_filter.clone();
+        let si_filter = source_ip.clone();
+        let di_filter = destination_ip.clone();
+        let sp_filter = source_port.clone();
+        let dp_filter = destination_port.clone();
+        menu = menu.submenu(
+            apply_filter_label.clone(),
+            window,
+            cx,
+            move |submenu, _window, _cx| {
+                let mut submenu = context_filter_item(
+                    submenu,
+                    se_label.clone(),
+                    se_filter.clone(),
+                    apply_view.clone(),
+                );
+                submenu = context_filter_item(
+                    submenu,
+                    de_label.clone(),
+                    de_filter.clone(),
+                    apply_view.clone(),
+                );
+                submenu = context_filter_item(
+                    submenu,
+                    st_label.clone(),
+                    st_filter.clone(),
+                    apply_view.clone(),
+                );
+                submenu = context_filter_item(
+                    submenu,
+                    pr_label.clone(),
+                    pr_filter.clone(),
+                    apply_view.clone(),
+                );
+                submenu = submenu.separator();
+                submenu = context_filter_item(
+                    submenu,
+                    si_label.clone(),
+                    si_filter.clone(),
+                    apply_view.clone(),
+                );
+                submenu = context_filter_item(
+                    submenu,
+                    di_label.clone(),
+                    di_filter.clone(),
+                    apply_view.clone(),
+                );
+                submenu = context_filter_item(
+                    submenu,
+                    sp_label.clone(),
+                    sp_filter.clone(),
+                    apply_view.clone(),
+                );
+                submenu = context_filter_item(
+                    submenu,
+                    dp_label.clone(),
+                    dp_filter.clone(),
+                    apply_view.clone(),
+                );
+                submenu
+            },
+        );
+        let cs_label = copy_source_label.clone();
+        let cd_label = copy_destination_label.clone();
+        let ci_label = copy_info_label.clone();
+        let cs_text = copy_source.clone();
+        let cd_text = copy_destination.clone();
+        let ci_text = copy_info.clone();
+        let copy_submenu = move |submenu: PopupMenu,
+                                 _window: &mut Window,
+                                 _cx: &mut Context<PopupMenu>| {
+            let submenu = context_copy_item(submenu, cs_label.clone(), cs_text.clone());
+            let submenu = context_copy_item(
+                submenu,
+                cd_label.clone(),
+                cd_text.clone(),
+            );
+            context_copy_item(submenu, ci_label.clone(), ci_text.clone())
+        };
+        menu = menu.submenu(copy_group_label.clone(), window, cx, copy_submenu);
+        menu
+    });
+
     element.into_any_element()
+}
+
+fn context_filter_item(
+    menu: PopupMenu,
+    label: String,
+    filter: Option<String>,
+    view: WeakEntity<WorkbenchView>,
+) -> PopupMenu {
+    let filter_for_click = filter.clone();
+    menu.item(
+        PopupMenuItem::new(label)
+            .disabled(filter.is_none())
+            .on_click(move |_, _, cx| {
+                let Some(filter) = filter_for_click.clone() else {
+                    return;
+                };
+                view.update(cx, |this, cx| {
+                    this.pending_select_frame = None;
+                    this.pending_filter = Some(filter);
+                    cx.notify();
+                })
+                .ok();
+            }),
+    )
+}
+
+fn context_copy_item(menu: PopupMenu, label: String, text: Option<String>) -> PopupMenu {
+    let text_for_click = text.clone();
+    menu.item(
+        PopupMenuItem::new(label)
+            .disabled(text.is_none())
+            .on_click(move |_, _, cx| {
+                if let Some(text) = &text_for_click {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }
+            }),
+    )
 }
 
 fn cell(text: String, width: f32, right: bool, theme: &Theme, mono: bool) -> Div {

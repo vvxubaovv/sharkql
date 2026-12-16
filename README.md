@@ -57,13 +57,15 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 任意 tshark 显示字段过滤：DuckDB 可直接表达的字段继续走 SQL；其余简单单协议正向过滤器先按协议统计候选帧：不超过 20000 帧时从数据库 raw 生成临时 pcapng，超过 20000 帧或表达式含 OR/NOT/混合协议等复杂条件时直接对原始抓包文件执行 tshark；匹配帧号再回 DuckDB 排序分页。不新增数据库字段、不增大数据库；原始抓包文件缺失时，需要原文件的路径会明确报错。
 - 字节视图：始终显示完整帧的 Hex + ASCII；选中精确树中的协议/字段后，对应 `pos/size` 字节用橙色高亮。
 - Wireshark 精确树：协议行同层显示（Frame、Ethernet、IP、TCP/HTTP），字段缩进一层；默认全部协议折叠，生成精确树期间显示解析状态、不会先展开再收起；展开/折叠只影响该协议的字段，不收起其他协议；点击协议或字段同时选中并按范围高亮字节，15 秒超时保护。
-- 追踪 TCP/UDP 流：选中任意 TCP/UDP 包，点详情栏右上「追踪 TCP 流 / 追踪 UDP 流」，流内容在独立窗口打开，同时主窗口自动应用 `tcp.stream == N` / `udp.stream == N` 过滤器。
+- 追踪 TCP/UDP 流：右键任意 TCP/UDP 包，在包列表右键菜单中追踪该流；流内容在独立窗口打开，同时主窗口自动应用 `tcp.stream == N` / `udp.stream == N` 过滤器。
+- 包列表右键菜单（浮层）：追踪 TCP/UDP 流；作为过滤器应用源/目的 IP+端口、流、协议、仅 IP、仅端口；复制源/目的地址和帧信息。
 - MCP Server：`127.0.0.1:8787/mcp`，Bearer Token（`%APPDATA%\SharkQL\mcp-token`），工具 `capture_info`、`capture_stats`、`conversation_list`、`problem_summary`、`sql_query`、`packet_locate`、`apply_display_filter`、`packet_query`、`packet_get`、`stream_follow`、`filter_check`；全部参数校验、12 秒超时、panic 兜底，输出有上限。
 - stdio bridge：`sharkql-mcp.exe`，把 MCP stdio 客户端桥接到运行中的应用。
-- AI 助手：顶部栏右侧全高侧边栏，不占用包详情位置；聊天时包列表和包详情都保持可见；含复制对话、新对话、设置、捕获上下文栏、多行输入、`Ctrl+Enter` 发送、Markdown 回复渲染；AI 栏宽度与详情/字节分隔线均可拖动；OpenAI-compatible Provider + 工具调用循环；与外部 MCP 客户端共享同一套 `McpTools`。
+- AI 助手：顶部栏右侧全高侧边栏，不占用包详情位置；聊天时包列表和包详情都保持可见；含复制对话、新对话、捕获上下文栏、多行输入、`Ctrl+Enter` 发送、Markdown 回复渲染；AI 栏宽度与详情/字节分隔线均可拖动；OpenAI-compatible Provider + 工具调用循环；与外部 MCP 客户端共享同一套 `McpTools`。
 - 设置页关闭：右上「关闭」、底部「返回」，或点击卡片外空白区域；点卡片内部不会误关闭。
 - Shark Dark / Light：品牌背景 `#0F141B`、橙色 `#FFA726` 强调，按钮/选中/列表都使用品牌色。语言/主题只在设置页切换，顶部栏不再放快捷按钮。
 - 关闭捕获：关闭 DuckDB 连接、清空列表/详情，回到欢迎页。
+- 拖放打开：可以从 Windows 资源管理器把一个抓包文件直接拖入 SharkQL 窗口打开；在设置页拖入同样会打开抓包。
 - 设置页：tshark 路径。AI Provider 模板（DeepSeek/OpenAI/Ollama/Custom）。Base URL、模型、API Key（Windows 凭据管理器）。保存 tshark 路径后立即重新探测，不需要重启。
 - 捕获缓存：按源文件规范路径 + 大小 + mtime 生成稳定 DuckDB 缓存；同一文件再次打开直接复用，不再重新跑 tshark。
 - 包缓存目录可在设置页用系统文件夹选择器修改，默认 `%LOCALAPPDATA%\SharkQL\captures`；修改后新打开的抓包使用新目录。

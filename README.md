@@ -61,7 +61,8 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - Wireshark 精确树：协议行同层显示（Frame、Ethernet、IP、TCP/HTTP），字段缩进一层；默认全部协议折叠，生成精确树期间显示解析状态、不会先展开再收起；展开/折叠只影响该协议的字段，不收起其他协议；点击协议或字段同时选中并按范围高亮字节，15 秒超时保护。
 - 追踪 TCP/UDP 流：右键任意 TCP/UDP 包，在包列表右键菜单中追踪该流；流内容在独立窗口打开，同时主窗口自动应用 `tcp.stream == N` / `udp.stream == N` 过滤器。
 - 包列表右键菜单（浮层）：追踪 TCP/UDP 流；作为过滤器应用源/目的 IP+端口、流、协议、仅 IP、仅端口；复制源/目的地址和帧信息。
-- MCP Server：`127.0.0.1:8787/mcp`，Bearer Token（`%APPDATA%\SharkQL\mcp-token`），工具 `capture_info`、`capture_stats`、`conversation_list`、`problem_summary`、`sql_query`、`packet_locate`、`apply_display_filter`、`packet_query`、`packet_get`、`stream_follow`、`filter_check`；全部参数校验、12 秒超时、panic 兜底，输出有上限。
+- MCP Server：`127.0.0.1:8787/mcp`，Bearer Token（`%APPDATA%\SharkQL\mcp-token`），工具 `capture_info`、`list_windows`、`switch_window`、`capture_stats`、`conversation_list`、`problem_summary`、`sql_query`、`packet_locate`、`apply_display_filter`、`packet_query`、`packet_get`、`stream_follow`、`filter_check`；全部参数校验、12 秒超时、panic 兜底，输出有上限。
+- 多标签页与多窗口：顶部标签栏支持新建、关闭、切换和用鼠标拖动重排标签页；每个标签页拥有独立的捕获会话、过滤器、分页缓存和 AI 对话。把标签拖出窗口即可拉出新窗口，拖到另一个 SharkQL 窗口上即可合并过去；窗口仅剩一个标签页被拖走时会自动关闭。MCP 的 `list_windows` / `switch_window` 可查看并切换当前前台捕获。
 - stdio bridge：`sharkql-mcp.exe`，把 MCP stdio 客户端桥接到运行中的应用。
 - AI 助手：顶部栏右侧全高侧边栏，不占用包详情位置；聊天时包列表和包详情都保持可见；含复制对话、新对话、捕获上下文栏、多行输入、`Ctrl+Enter` 发送、Markdown 回复渲染；AI 栏宽度与详情/字节分隔线均可拖动；OpenAI-compatible Provider + 工具调用循环；与外部 MCP 客户端共享同一套 `McpTools`。
 - 设置页关闭：右上「关闭」、底部「返回」，或点击卡片外空白区域；点卡片内部不会误关闭。

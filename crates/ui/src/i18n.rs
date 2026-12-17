@@ -143,6 +143,12 @@ impl I18n {
             (Language::EnUs, "status.querying") => "Querying",
             (Language::ZhCn, "status.cancelling") => "正在中断…",
             (Language::EnUs, "status.cancelling") => "Stopping…",
+            (Language::ZhCn, "tabs.new") => "新标签页",
+            (Language::EnUs, "tabs.new") => "New tab",
+            (Language::ZhCn, "tabs.close") => "关闭标签页",
+            (Language::EnUs, "tabs.close") => "Close tab",
+            (Language::ZhCn, "tabs.new_button") => "新建标签页",
+            (Language::EnUs, "tabs.new_button") => "New tab",
             (Language::ZhCn, "status.ms") => "ms",
             (Language::EnUs, "status.ms") => "ms",
 

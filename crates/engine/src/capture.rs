@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context as _, Result};
 use async_channel::Sender;
 use sharkql_api::{
-    CaptureStats, Captures, ConversationRow, ExactDetail, FollowStream, FrameDetail, FrameRow,
-    ImportEvent, PacketSort, QueryResult, Settings, StreamProtocol,
+    CaptureFactory, CaptureHub, CaptureStats, Captures, ConversationRow, ExactDetail,
+    FollowStream, FrameDetail, FrameRow, ImportEvent, PacketSort, QueryResult, Settings,
+    StreamProtocol,
 };
 
 use crate::filter::{self, CompiledFilter, FilterError};
@@ -760,7 +761,7 @@ impl FilterService {
 }
 
 pub struct CaptureManager {
-    dissector: parking_lot::RwLock<Arc<Dissector>>,
+    dissector: Arc<parking_lot::RwLock<Arc<Dissector>>>,
     store: Arc<Store>,
     filter: Arc<FilterService>,
     settings: Settings,
@@ -776,8 +777,22 @@ impl CaptureManager {
         filter: Arc<FilterService>,
         settings: Settings,
     ) -> Arc<Self> {
+        Self::with_shared_dissector(
+            Arc::new(parking_lot::RwLock::new(dissector)),
+            store,
+            filter,
+            settings,
+        )
+    }
+
+    pub fn with_shared_dissector(
+        dissector: Arc<parking_lot::RwLock<Arc<Dissector>>>,
+        store: Arc<Store>,
+        filter: Arc<FilterService>,
+        settings: Settings,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            dissector: parking_lot::RwLock::new(dissector),
+            dissector,
             store,
             filter,
             settings,
@@ -1387,6 +1402,23 @@ impl sharkql_kernel::Plugin for FilterPlugin {
 
 pub struct CapturePlugin;
 
+struct EngineCaptureFactory {
+    dissector: Arc<parking_lot::RwLock<Arc<Dissector>>>,
+    filter: Arc<FilterService>,
+    settings: Settings,
+}
+
+impl CaptureFactory for EngineCaptureFactory {
+    fn create_capture(&self) -> Arc<dyn sharkql_api::CaptureApi> {
+        CaptureManager::with_shared_dissector(
+            self.dissector.clone(),
+            Store::new(),
+            self.filter.clone(),
+            self.settings.clone(),
+        )
+    }
+}
+
 impl sharkql_kernel::Plugin for CapturePlugin {
     fn meta(&self) -> sharkql_kernel::PluginMeta {
         sharkql_kernel::PluginMeta::new("capture-manager", "Capture manager")
@@ -1404,11 +1436,20 @@ impl sharkql_kernel::Plugin for CapturePlugin {
 
     fn apply(&self, ctx: sharkql_kernel::Context, _config: serde_json::Value) -> Result<()> {
         let dissector = (*ctx.require::<Arc<Dissector>>("dissector")?).clone();
-        let store = (*ctx.require::<Arc<Store>>("store")?).clone();
         let filter = (*ctx.require::<Arc<FilterService>>("filter")?).clone();
         let settings = (*ctx.require::<Settings>(sharkql_api::services::SETTINGS)?).clone();
-        let manager = CaptureManager::new(dissector, store, filter, settings);
-        ctx.provide(sharkql_api::services::CAPTURES, Captures(manager))?;
+        let shared_dissector = Arc::new(parking_lot::RwLock::new(dissector));
+        let factory = Arc::new(EngineCaptureFactory {
+            dissector: shared_dissector,
+            filter,
+            settings,
+        });
+        let hub = CaptureHub::new(factory);
+        ctx.provide("capture.hub", hub.clone())?;
+        ctx.provide(
+            sharkql_api::services::CAPTURES,
+            Captures(hub as Arc<dyn sharkql_api::CaptureApi>),
+        )?;
         Ok(())
     }
 }

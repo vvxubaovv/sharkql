@@ -62,26 +62,30 @@ impl UiController for ChannelUiController {
 #[derive(Clone)]
 pub struct McpTools {
     capture: Arc<dyn CaptureApi>,
-    ui: Arc<Mutex<Option<Arc<dyn UiController>>>>,
+    ui: Arc<Mutex<Vec<Arc<dyn UiController>>>>,
 }
 
 impl McpTools {
     pub fn new(capture: Arc<dyn CaptureApi>) -> Self {
         Self {
             capture,
-            ui: Arc::new(Mutex::new(None)),
+            ui: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     pub fn set_ui_controller(&self, controller: Arc<dyn UiController>) {
-        *self.ui.lock() = Some(controller);
+        self.ui.lock().push(controller);
     }
 
-    fn ui(&self) -> Result<Arc<dyn UiController>> {
-        self.ui
-            .lock()
-            .clone()
-            .ok_or_else(|| anyhow!("SharkQL UI is not connected"))
+    fn send_ui(&self, command: UiCommand) -> Result<()> {
+        let controllers = self.ui.lock().clone();
+        if controllers.is_empty() {
+            return Err(anyhow!("SharkQL UI is not connected"));
+        }
+        for controller in controllers {
+            controller.send(command.clone());
+        }
+        Ok(())
     }
 
     pub fn definitions(&self) -> Vec<ToolDef> {
@@ -92,6 +96,29 @@ impl McpTools {
                 schema: json!({
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "list_windows",
+                description:
+                    "List all open capture tabs/windows. Each entry has an id, title, file path and active flag. Use switch_window to target another capture.",
+                schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "switch_window",
+                description:
+                    "Switch the active capture tab/window by id. Subsequent MCP tools and the SharkQL UI target the selected capture.",
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer", "minimum": 1}
+                    },
+                    "required": ["id"],
                     "additionalProperties": false
                 }),
             },
@@ -299,6 +326,8 @@ impl McpTools {
         }
         match name {
             "capture_info" => self.capture_info(),
+            "list_windows" => self.list_windows(),
+            "switch_window" => self.switch_window(args),
             "capture_stats" => self.capture_stats(),
             "conversation_list" => self.conversation_list(args),
             "problem_summary" => self.problem_summary(args),
@@ -310,7 +339,7 @@ impl McpTools {
             "stream_follow" => self.stream_follow(args),
             "filter_check" => self.filter_check(args),
             other => Err(anyhow!(
-                "unknown tool `{other}`; available tools: capture_info, capture_stats, conversation_list, problem_summary, sql_query, packet_locate, apply_display_filter, packet_query, packet_get, stream_follow, filter_check"
+                "unknown tool `{other}`; available tools: capture_info, list_windows, switch_window, capture_stats, conversation_list, problem_summary, sql_query, packet_locate, apply_display_filter, packet_query, packet_get, stream_follow, filter_check"
             )),
         }
     }
@@ -362,6 +391,38 @@ impl McpTools {
             "path": self.capture.current_path().map(|path| path.display().to_string()),
             "frames": count,
             "importing": importing,
+        }))?)
+    }
+
+    fn list_windows(&self) -> Result<String> {
+        let captures = self.capture.list_captures();
+        let active = captures.iter().find(|capture| capture.active).map(|capture| capture.id);
+        let windows = captures
+            .into_iter()
+            .map(|capture| {
+                json!({
+                    "id": capture.id,
+                    "title": capture.title,
+                    "path": capture.path,
+                    "active": capture.active,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::to_string_pretty(&json!({
+            "active": active,
+            "windows": windows,
+        }))?)
+    }
+
+    fn switch_window(&self, args: &Value) -> Result<String> {
+        let id = self.required_i64(args, "switch_window", "id")?;
+        if id <= 0 {
+            return Err(anyhow!("`id` for `switch_window` must be positive"));
+        }
+        self.capture.switch_capture(id as u64)?;
+        Ok(serde_json::to_string_pretty(&json!({
+            "switched": true,
+            "id": id,
         }))?)
     }
 
@@ -556,7 +617,7 @@ impl McpTools {
             .rows
             .first()
             .ok_or_else(|| anyhow!("frame {frame_no} does not exist"))?;
-        self.ui()?.send(UiCommand::SelectFrame(frame_no));
+        self.send_ui(UiCommand::SelectFrame(frame_no))?;
         Ok(serde_json::to_string_pretty(&json!({
             "selected": true,
             "frame": frame_no,
@@ -577,7 +638,7 @@ impl McpTools {
             ));
         }
         self.capture.filter_sql(filter)?;
-        self.ui()?.send(UiCommand::ApplyFilter(filter.to_string()));
+        self.send_ui(UiCommand::ApplyFilter(filter.to_string()))?;
         Ok(serde_json::to_string_pretty(&json!({
             "applied": true,
             "filter": filter,

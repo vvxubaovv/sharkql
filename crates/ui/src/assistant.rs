@@ -96,7 +96,8 @@ pub fn run_agent(
              or HH:MM:SS time of day; use apply_display_filter to apply a display filter and \
              show matching packets. For a time-only request use packet_locate, not a \
              frame.time filter. Use sql_query for custom read-only SELECT/WITH analysis \
-             over the `frames` table; it returns at most 200 rows. \
+             over the `frames` table; it returns at most 200 rows. Use list_windows and \
+             switch_window when the user wants to inspect or switch the foreground capture tab. \
              Be concise. Reply in the user's language.",
         ),
     );

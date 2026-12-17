@@ -16,7 +16,7 @@ use gpui_kit::*;
 use gpui_kit::{ClipboardItem, ExternalPaths};
 use serde_json::Value;
 use sharkql_api::{
-    Captures, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent, PacketSort,
+    CaptureHub, ExactDetail, FollowStream, FrameDetail, FrameRow, ImportEvent, PacketSort,
     PacketSortColumn, StreamProtocol,
 };
 use sharkql_kernel::{Context as KernelContext, Plugin, PluginMeta};
@@ -241,6 +241,8 @@ impl Render for FollowWindowView {
 pub struct WorkbenchView {
     settings: std::sync::Arc<SettingsStore>,
     capture: std::sync::Arc<dyn sharkql_api::CaptureApi>,
+    hub: Arc<CaptureHub>,
+    session_id: u64,
     i18n: Rc<I18n>,
     filter_input: Entity<InputState>,
     filter_history: Vec<String>,
@@ -323,14 +325,29 @@ pub struct WorkbenchView {
 
 impl WorkbenchView {
     pub fn new(ctx: &KernelContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial_path = std::env::args()
+            .nth(1)
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        Self::new_for_tab(ctx, window, cx, initial_path)
+    }
+
+    pub fn new_for_tab(
+        ctx: &KernelContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial_path: Option<PathBuf>,
+    ) -> Self {
         let settings = ctx
             .require::<std::sync::Arc<SettingsStore>>("settings.store")
             .expect("settings plugin must be active");
         let settings = (*settings).clone();
         let filter_history = settings.filter_history();
-        let captures = ctx
-            .require::<Captures>(sharkql_api::services::CAPTURES)
-            .expect("capture plugin must be active");
+        let hub = (*ctx
+            .require::<Arc<CaptureHub>>("capture.hub")
+            .expect("capture hub must be active"))
+        .clone();
+        let (session_id, capture) = hub.create_capture();
         let i18n = ctx
             .require::<I18n>("i18n")
             .expect("i18n plugin must be active");
@@ -403,7 +420,9 @@ impl WorkbenchView {
 
         let mut view = Self {
             settings,
-            capture: captures.0.clone(),
+            capture,
+            hub,
+            session_id,
             i18n,
             filter_input,
             filter_history,
@@ -494,11 +513,8 @@ impl WorkbenchView {
 
         // `sharkql <capture.pcapng>` opens the file directly. Useful for file
         // association and for headless-ish smoke testing of the UI.
-        if let Some(path) = std::env::args().nth(1) {
-            let path = PathBuf::from(path);
-            if path.is_file() {
-                view.open_path(path, cx);
-            }
+        if let Some(path) = initial_path {
+            view.open_path(path, cx);
         }
 
         view
@@ -979,6 +995,9 @@ impl WorkbenchView {
     }
 
     fn handle_ui_command(&mut self, command: UiCommand, cx: &mut Context<Self>) {
+        if self.hub.active_id() != Some(self.session_id) {
+            return;
+        }
         match command {
             UiCommand::SelectFrame(frame_no) => self.locate_frame(frame_no, cx),
             UiCommand::ApplyFilter(filter) => {
@@ -1242,7 +1261,14 @@ impl WorkbenchView {
         if text.is_empty() {
             return;
         }
-        self.assistant_messages.push(AiMessage::user(text));
+        let message = match self.capture.current_path() {
+            Some(path) => format!(
+                "当前标签页抓包文件：{}\n{text}",
+                path.display()
+            ),
+            None => text,
+        };
+        self.assistant_messages.push(AiMessage::user(message));
         self.assistant_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
@@ -3744,6 +3770,764 @@ impl Render for WorkbenchView {
     }
 }
 
+#[derive(Clone)]
+struct TabEntry {
+    session_id: u64,
+    view: Entity<WorkbenchView>,
+}
+
+#[derive(Clone)]
+struct TabWindowRegistration {
+    host_id: u64,
+    host: WeakEntity<TabWindowView>,
+    bounds: Bounds<Pixels>,
+}
+
+#[derive(Clone)]
+struct TabDrag {
+    source_host_id: u64,
+    session_id: u64,
+    title: String,
+}
+
+struct TabDragPreview {
+    title: String,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        div()
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(theme.colors.list)
+            .border_1()
+            .border_color(theme.colors.border)
+            .text_size(px(11.))
+            .text_color(theme.colors.foreground)
+            .child(self.title.clone())
+    }
+}
+
+thread_local! {
+    static TAB_WINDOW_REGISTRY: std::cell::RefCell<Vec<TabWindowRegistration>> =
+        std::cell::RefCell::new(Vec::new());
+    static NEXT_TAB_WINDOW_ID: std::cell::Cell<u64> = std::cell::Cell::new(1);
+    static CURRENT_TAB_DRAG: std::cell::RefCell<Option<TabDrag>> =
+        std::cell::RefCell::new(None);
+}
+
+fn next_tab_window_id() -> u64 {
+    NEXT_TAB_WINDOW_ID.with(|next| {
+        let id = next.get();
+        next.set(id.saturating_add(1));
+        id
+    })
+}
+
+fn register_tab_window(
+    host_id: u64,
+    host: WeakEntity<TabWindowView>,
+    bounds: Bounds<Pixels>,
+) {
+    TAB_WINDOW_REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        registry.retain(|entry| entry.host_id != host_id && entry.host.upgrade().is_some());
+        registry.push(TabWindowRegistration {
+            host_id,
+            host,
+            bounds,
+        });
+    });
+}
+
+fn remove_tab_window(host_id: u64) {
+    TAB_WINDOW_REGISTRY.with(|registry| {
+        registry
+            .borrow_mut()
+            .retain(|entry| entry.host_id != host_id);
+    });
+}
+
+fn tab_window_by_id(host_id: u64) -> Option<Entity<TabWindowView>> {
+    TAB_WINDOW_REGISTRY.with(|registry| {
+        registry
+            .borrow()
+            .iter()
+            .find(|entry| entry.host_id == host_id)
+            .and_then(|entry| entry.host.upgrade())
+    })
+}
+
+fn tab_window_at(point: Point<Pixels>, exclude_host_id: u64) -> Option<Entity<TabWindowView>> {
+    TAB_WINDOW_REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        registry.retain(|entry| entry.host.upgrade().is_some());
+        registry
+            .iter()
+            .find(|entry| entry.host_id != exclude_host_id && entry.bounds.contains(&point))
+            .and_then(|entry| entry.host.upgrade())
+    })
+}
+
+fn initial_tab_window_bounds(cx: &App) -> WindowBounds {
+    const WIDTH_RATIO: f32 = 0.75;
+    const ASPECT_RATIO: f32 = 1360.0 / 860.0;
+    const FALLBACK_WIDTH: f32 = 1360.0;
+    const FALLBACK_HEIGHT: f32 = 860.0;
+
+    let (screen_x, screen_y, screen_width, screen_height) = cx
+        .primary_display()
+        .map(|display| {
+            let bounds = display.bounds();
+            (
+                bounds.origin.x.as_f32(),
+                bounds.origin.y.as_f32(),
+                bounds.size.width.as_f32(),
+                bounds.size.height.as_f32(),
+            )
+        })
+        .filter(|(_, _, width, height)| *width > 0.0 && *height > 0.0)
+        .unwrap_or((0.0, 0.0, FALLBACK_WIDTH, FALLBACK_HEIGHT));
+
+    let width = (screen_width * WIDTH_RATIO).max(640.0);
+    let height = width / ASPECT_RATIO;
+    let origin_x = screen_x + (screen_width - width) / 2.0;
+    let origin_y = screen_y + (screen_height - height) / 2.0;
+
+    WindowBounds::Windowed(Bounds {
+        origin: point(px(origin_x), px(origin_y)),
+        size: size(px(width), px(height)),
+    })
+}
+
+pub fn open_tab_window(
+    ctx: &KernelContext,
+    cx: &mut App,
+    initial_path: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let ctx_for_window = ctx.clone();
+    let options = WindowOptions {
+        window_bounds: Some(initial_tab_window_bounds(cx)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("SharkQL".into()),
+            ..TitlebarOptions::default()
+        }),
+        ..WindowOptions::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        cx.new(|cx| TabWindowView::new(&ctx_for_window, window, cx, initial_path))
+    })
+    .map_err(|error| anyhow::anyhow!("open SharkQL window: {error}"))?;
+    Ok(())
+}
+
+fn open_tab_window_with_views(
+    ctx: &KernelContext,
+    views: Vec<Entity<WorkbenchView>>,
+    bounds: Option<Bounds<Pixels>>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let ctx_for_window = ctx.clone();
+    let window_bounds = match bounds {
+        Some(bounds) => WindowBounds::Windowed(Bounds {
+            origin: point(bounds.origin.x + px(24.), bounds.origin.y + px(24.)),
+            size: bounds.size,
+        }),
+        None => initial_tab_window_bounds(cx),
+    };
+    let options = WindowOptions {
+        window_bounds: Some(window_bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some("SharkQL".into()),
+            ..TitlebarOptions::default()
+        }),
+        ..WindowOptions::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        cx.new(|cx| TabWindowView::new_with_views(&ctx_for_window, window, cx, views))
+    })
+    .map_err(|error| anyhow::anyhow!("open SharkQL window: {error}"))?;
+    Ok(())
+}
+
+struct TabWindowView {
+    ui_ctx: KernelContext,
+    hub: Arc<CaptureHub>,
+    i18n: Rc<I18n>,
+    tabs: Vec<TabEntry>,
+    active: usize,
+    host_id: u64,
+    window_handle: AnyWindowHandle,
+    titles: Vec<String>,
+    window_title: String,
+}
+
+impl TabWindowView {
+    fn new(
+        ctx: &KernelContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial_path: Option<PathBuf>,
+    ) -> Self {
+        let view = cx.new(|cx| WorkbenchView::new_for_tab(ctx, window, cx, initial_path));
+        Self::new_with_views(ctx, window, cx, vec![view])
+    }
+
+    fn new_with_views(
+        ctx: &KernelContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        views: Vec<Entity<WorkbenchView>>,
+    ) -> Self {
+        let hub = (*ctx
+            .require::<Arc<CaptureHub>>("capture.hub")
+            .expect("capture hub must be active"))
+        .clone();
+        let i18n = ctx
+            .require::<I18n>("i18n")
+            .expect("i18n plugin must be active");
+        let tabs = views
+            .into_iter()
+            .map(|view| TabEntry {
+                session_id: view.read(cx).session_id,
+                view,
+            })
+            .collect::<Vec<_>>();
+        let titles = tabs
+            .iter()
+            .map(|tab| Self::title_for_view(&tab.view, cx))
+            .collect::<Vec<_>>();
+        if let Some(tab) = tabs.first() {
+            hub.set_active(tab.session_id);
+        }
+        let this = Self {
+            ui_ctx: ctx.clone(),
+            hub: hub.clone(),
+            i18n,
+            tabs,
+            active: 0,
+            host_id: next_tab_window_id(),
+            window_handle: window.window_handle(),
+            titles,
+            window_title: String::new(),
+        };
+
+        let active_rx = hub.subscribe_active();
+        cx.spawn(async move |this, cx| {
+            while let Ok(id) = active_rx.recv().await {
+                log::info!("tab window received active session {id}");
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        if let Some(index) = this.tabs.iter().position(|tab| tab.session_id == id) {
+                            if this.active != index {
+                                this.active = index;
+                                this.sync_active(window, cx);
+                                window.activate_window();
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let alive = this
+                .update(cx, |this, cx| {
+                    this.refresh_titles(cx);
+                    !this.tabs.is_empty()
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+
+        this
+    }
+
+    fn title_for_view(view: &Entity<WorkbenchView>, cx: &App) -> String {
+        let view = view.read(cx);
+        view.capture
+            .current_path()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| view.i18n.t("tabs.new").to_string())
+    }
+
+    fn titles_now(&self, cx: &App) -> Vec<String> {
+        self.tabs
+            .iter()
+            .map(|tab| Self::title_for_view(&tab.view, cx))
+            .collect()
+    }
+
+    fn refresh_titles(&mut self, cx: &mut Context<Self>) {
+        let titles = self.titles_now(cx);
+        if titles != self.titles {
+            self.titles = titles;
+            cx.notify();
+        }
+    }
+
+    fn sync_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        log::info!("sync active host session={}", tab.session_id);
+        self.hub.set_active(tab.session_id);
+        let title = format!("{} - SharkQL", self.titles_now(cx).get(self.active).cloned().unwrap_or_default());
+        self.window_title = title.clone();
+        window.set_window_title(&title);
+        cx.notify();
+    }
+
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() || self.active == index {
+            return;
+        }
+        log::info!(
+            "activate tab index={index} session={}",
+            self.tabs[index].session_id
+        );
+        self.active = index;
+        self.sync_active(window, cx);
+    }
+
+    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ctx = self.ui_ctx.clone();
+        let view = cx.new(|cx| WorkbenchView::new_for_tab(&ctx, window, cx, None));
+        let session_id = view.read(cx).session_id;
+        log::info!("new tab session={session_id}");
+        self.tabs.push(TabEntry { session_id, view });
+        self.active = self.tabs.len() - 1;
+        self.refresh_titles(cx);
+        self.sync_active(window, cx);
+    }
+
+    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(index);
+        log::info!("close tab session={}", tab.session_id);
+        self.hub.remove_capture(tab.session_id);
+        if self.tabs.is_empty() {
+            window.remove_window();
+            return;
+        }
+        if index < self.active {
+            self.active -= 1;
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        self.refresh_titles(cx);
+        self.sync_active(window, cx);
+    }
+
+    fn remove_tab_by_session(&mut self, session_id: u64) -> Option<(TabEntry, bool)> {
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| tab.session_id == session_id)?;
+        let tab = self.tabs.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        Some((tab, self.tabs.is_empty()))
+    }
+
+    fn accept_tab_drop(
+        &mut self,
+        drag: &TabDrag,
+        insert_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        log::info!(
+            "accept tab drop source_host={} session={} target_host={} insert={insert_index:?}",
+            drag.source_host_id,
+            drag.session_id,
+            self.host_id
+        );
+        CURRENT_TAB_DRAG.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        if drag.source_host_id == self.host_id {
+            let Some(source_index) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.session_id == drag.session_id)
+            else {
+                return;
+            };
+            let target_before = insert_index.unwrap_or(self.tabs.len()).min(self.tabs.len());
+            let tab = self.tabs.remove(source_index);
+            let target = if source_index < target_before {
+                target_before - 1
+            } else {
+                target_before
+            }
+            .min(self.tabs.len());
+            self.tabs.insert(target, tab);
+            self.active = target;
+            self.refresh_titles(cx);
+            self.sync_active(window, cx);
+            return;
+        }
+
+        let Some(source_host) = tab_window_by_id(drag.source_host_id) else {
+            return;
+        };
+        let removed = source_host.update(cx, |source, cx| {
+            let removed = source.remove_tab_by_session(drag.session_id);
+            if removed.is_some() {
+                source.refresh_titles(cx);
+                cx.notify();
+            }
+            removed
+        });
+        let Some((tab, empty)) = removed else {
+            return;
+        };
+        let target = insert_index.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        self.tabs.insert(target, tab);
+        self.active = target;
+        self.refresh_titles(cx);
+        self.sync_active(window, cx);
+        if empty {
+            let handle = source_host.read(cx).window_handle;
+            let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn drop_tab_outside(
+        &mut self,
+        drag: TabDrag,
+        cursor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        CURRENT_TAB_DRAG.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        let bounds = window.bounds();
+        let screen_position = point(bounds.origin.x + cursor.x, bounds.origin.y + cursor.y);
+        log::info!(
+            "tab drag left window at cursor=({},{}) screen=({},{}) source={} session={}",
+            cursor.x.as_f32(),
+            cursor.y.as_f32(),
+            screen_position.x.as_f32(),
+            screen_position.y.as_f32(),
+            drag.source_host_id,
+            drag.session_id
+        );
+        let same_host = drag.source_host_id == self.host_id;
+        let (tab, empty, source_handle) = if same_host {
+            let Some((tab, empty)) = self.remove_tab_by_session(drag.session_id) else {
+                return;
+            };
+            (tab, empty, self.window_handle)
+        } else {
+            let Some(source_host) = tab_window_by_id(drag.source_host_id) else {
+                return;
+            };
+            let removed = source_host.update(cx, |source, cx| {
+                let removed = source.remove_tab_by_session(drag.session_id);
+                if removed.is_some() {
+                    source.refresh_titles(cx);
+                    cx.notify();
+                }
+                removed
+            });
+            let Some((tab, empty)) = removed else {
+                return;
+            };
+            let handle = source_host.read(cx).window_handle;
+            (tab, empty, handle)
+        };
+
+        if let Some(target) = tab_window_at(screen_position, self.host_id) {
+            let target_handle = target.read(cx).window_handle;
+            let target_session = tab.session_id;
+            let tab_for_target = tab.clone();
+            target.update(cx, |target, cx| {
+                let index = target.tabs.len();
+                target.tabs.push(tab_for_target);
+                target.active = index;
+                target.refresh_titles(cx);
+                target.hub.set_active(target_session);
+                cx.notify();
+            });
+            let _ = cx.update_window(target_handle, |_, window, _| {
+                window.activate_window();
+            });
+            if empty {
+                if same_host {
+                    window.remove_window();
+                } else {
+                    let _ =
+                        cx.update_window(source_handle, |_, window, _| window.remove_window());
+                }
+            } else if same_host {
+                self.refresh_titles(cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        let new_bounds = Bounds {
+            origin: point(
+                screen_position.x - px(100.),
+                screen_position.y - px(14.),
+            ),
+            size: bounds.size,
+        };
+        if let Err(error) = open_tab_window_with_views(
+            &self.ui_ctx,
+            vec![tab.view.clone()],
+            Some(new_bounds),
+            cx,
+        ) {
+            log::error!("detach tab: {error}");
+            self.restore_moved_tab(&drag, tab, same_host, window, cx);
+            return;
+        }
+
+        if empty {
+            if same_host {
+                window.remove_window();
+            } else {
+                let _ = cx.update_window(source_handle, |_, window, _| window.remove_window());
+            }
+        } else if same_host {
+            self.refresh_titles(cx);
+            cx.notify();
+        }
+    }
+
+    fn restore_moved_tab(
+        &mut self,
+        drag: &TabDrag,
+        tab: TabEntry,
+        same_host: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if same_host {
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+            self.refresh_titles(cx);
+            self.sync_active(window, cx);
+        } else if let Some(source_host) = tab_window_by_id(drag.source_host_id) {
+            source_host.update(cx, |source, cx| {
+                let session_id = tab.session_id;
+                source.tabs.push(tab);
+                source.active = source.tabs.len() - 1;
+                source.hub.set_active(session_id);
+                source.refresh_titles(cx);
+                cx.notify();
+            });
+        }
+    }
+}
+
+impl Drop for TabWindowView {
+    fn drop(&mut self) {
+        for tab in &self.tabs {
+            self.hub.remove_capture(tab.session_id);
+        }
+        remove_tab_window(self.host_id);
+    }
+}
+
+impl Render for TabWindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        register_tab_window(
+            self.host_id,
+            cx.entity().downgrade(),
+            window.bounds(),
+        );
+        if self.tabs.is_empty() {
+            return div().size_full();
+        }
+        let theme = Theme::global(cx).clone();
+        let titles = self.titles_now(cx);
+        if titles != self.titles {
+            self.titles = titles;
+        }
+        let active = self.active.min(self.tabs.len() - 1);
+        self.active = active;
+        let active_title = self
+            .titles
+            .get(active)
+            .cloned()
+            .unwrap_or_else(|| "SharkQL".to_string());
+        let window_title = format!("{active_title} - SharkQL");
+        if window_title != self.window_title {
+            self.window_title = window_title.clone();
+            window.set_window_title(&window_title);
+        }
+
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(32.))
+            .px_2()
+            .flex_shrink_0()
+            .bg(theme.colors.list_head)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .text_size(px(11.));
+        for index in 0..self.tabs.len() {
+            let tab = self.tabs[index].clone();
+            let selected = index == active;
+            let title = self
+                .titles
+                .get(index)
+                .cloned()
+                .unwrap_or_default();
+            let close_tooltip = self.i18n.t("tabs.close");
+            let drag = TabDrag {
+                source_host_id: self.host_id,
+                session_id: tab.session_id,
+                title: title.clone(),
+            };
+            let tab_element = div()
+                .id(("window-tab", tab.session_id as usize))
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(26.))
+                .px_2()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .bg(if selected {
+                    theme.colors.background
+                } else {
+                    theme.colors.list_head
+                })
+                .text_color(if selected {
+                    theme.colors.foreground
+                } else {
+                    theme.colors.muted_foreground
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate(index, window, cx);
+                }))
+                .on_drag(drag, |drag, _offset, _window, cx| {
+                    log::info!(
+                        "tab drag started session={} source_host={}",
+                        drag.session_id,
+                        drag.source_host_id
+                    );
+                    CURRENT_TAB_DRAG.with(|slot| {
+                        *slot.borrow_mut() = Some(drag.clone());
+                    });
+                    let title = drag.title.clone();
+                    cx.new(|_| TabDragPreview { title })
+                })
+                .on_drop::<TabDrag>(cx.listener(move |this, drag, window, cx| {
+                    this.accept_tab_drop(drag, Some(index), window, cx);
+                }))
+                .child(
+                    div()
+                        .max_w(px(180.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(title),
+                )
+                .child(
+                    Button::new(("window-tab-close", tab.session_id as usize))
+                        .compact()
+                        .outline()
+                        .label("×")
+                        .tooltip(close_tooltip)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(index, window, cx);
+                        })),
+                );
+            bar = bar.child(tab_element);
+        }
+        bar = bar
+            .child(
+                Button::new("new-window-tab")
+                    .compact()
+                    .outline()
+                    .label("+")
+                    .tooltip(self.i18n.t("tabs.new_button"))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx))),
+            )
+            .child(div().flex_1());
+        bar = bar.on_drop::<TabDrag>(cx.listener(|this, drag, window, cx| {
+            this.accept_tab_drop(drag, None, window, cx);
+        }));
+        let active_view = self.tabs[active].view.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.background)
+            .text_color(theme.colors.foreground)
+            .child(bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .child(active_view),
+            )
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _window, _cx| {
+                if let Some(tab) = this.tabs.get(this.active) {
+                    this.hub.set_active(tab.session_id);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|_this, _, _window, _cx| {
+                CURRENT_TAB_DRAG.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    let bounds = window.bounds();
+                    let screen_position =
+                        point(bounds.origin.x + event.position.x, bounds.origin.y + event.position.y);
+                    if bounds.contains(&screen_position) {
+                        CURRENT_TAB_DRAG.with(|slot| {
+                            *slot.borrow_mut() = None;
+                        });
+                        return;
+                    }
+                    let drag = CURRENT_TAB_DRAG.with(|slot| slot.borrow_mut().take());
+                    if let Some(drag) = drag {
+                        this.drop_tab_outside(drag, event.position, window, cx);
+                    }
+                }),
+            )
+    }
+}
+
 fn sanitize_stream_bytes(data: &[u8]) -> String {
     let decoded = String::from_utf8_lossy(data)
         .replace("\r\n", "\n")
@@ -4419,6 +5203,7 @@ impl Plugin for WorkbenchPlugin {
             sharkql_api::services::SETTINGS,
             "settings.store",
             "i18n",
+            "capture.hub",
             sharkql_api::services::CAPTURES,
         ]
     }

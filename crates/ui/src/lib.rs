@@ -9,4 +9,4 @@ pub mod workbench;
 
 pub use i18n::{I18n, I18nPlugin, Language};
 pub use settings::{AiConfig, AppConfig, SettingsPlugin, SettingsStore};
-pub use workbench::{WorkbenchPlugin, WorkbenchView};
+pub use workbench::{open_tab_window, WorkbenchPlugin, WorkbenchView};

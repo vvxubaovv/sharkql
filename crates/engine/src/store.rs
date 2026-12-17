@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use duckdb::types::Value;
@@ -22,6 +23,44 @@ use sharkql_api::{
 };
 
 use crate::filter::CompiledFilter;
+
+struct InterruptWatcher {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InterruptWatcher {
+    fn start(connection: &Connection, cancel: Option<&Arc<AtomicBool>>) -> Option<Self> {
+        let cancel = cancel?.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = stop.clone();
+        let interrupt = connection.interrupt_handle();
+        let handle = std::thread::Builder::new()
+            .name("sharkql-query-interrupt".into())
+            .spawn(move || {
+                while !stop_for_thread.load(Ordering::SeqCst) {
+                    if cancel.load(Ordering::SeqCst) {
+                        interrupt.interrupt();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for InterruptWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS frames (
@@ -217,11 +256,26 @@ impl Store {
         limit: usize,
         sort: Option<PacketSort>,
     ) -> Result<QueryResult> {
+        self.query_sorted_with_cancel(compiled, offset, limit, sort, None)
+    }
+
+    pub fn query_sorted_with_cancel(
+        &self,
+        compiled: &CompiledFilter,
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<QueryResult> {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
+            return Err(anyhow!("query cancelled"));
+        }
         let started = Instant::now();
         let guard = self.connection.lock();
         let connection = guard
             .as_ref()
             .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let _interrupt = InterruptWatcher::start(connection, cancel);
 
         let total: i64 =
             connection.query_row("SELECT count(*) FROM frames", [], |row| row.get(0))?;
@@ -303,11 +357,27 @@ impl Store {
         sort: Option<PacketSort>,
         filter: &str,
     ) -> Result<QueryResult> {
+        self.query_external_with_cancel(frame_nos, offset, limit, sort, filter, None)
+    }
+
+    pub fn query_external_with_cancel(
+        &self,
+        frame_nos: &[i64],
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+        filter: &str,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<QueryResult> {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
+            return Err(anyhow!("query cancelled"));
+        }
         let started = Instant::now();
         let mut guard = self.connection.lock();
         let connection = guard
             .as_mut()
             .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let _interrupt = InterruptWatcher::start(connection, cancel);
 
         connection.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS sharkql_filter_matches(frame_no BIGINT);\

@@ -282,29 +282,43 @@ pub fn run_agent(
                 }));
                 let _ = result_tx.send(result);
             });
-            let timeout_secs = if matches!(name, "packet_query" | "filter_check") {
-                75
+            let mut output = if matches!(name, "packet_query" | "filter_check") {
+                match result_rx.recv() {
+                    Ok(Ok(Ok(output))) => output,
+                    Ok(Ok(Err(error))) => sharkql_mcp::ToolOutput {
+                        text: error.to_string(),
+                        is_error: true,
+                    },
+                    Ok(Err(_)) => sharkql_mcp::ToolOutput {
+                        text: format!("MCP tool `{name}` panicked; conversation recovered"),
+                        is_error: true,
+                    },
+                    Err(_) => sharkql_mcp::ToolOutput {
+                        text: format!("MCP tool `{name}` stopped unexpectedly"),
+                        is_error: true,
+                    },
+                }
             } else {
-                15
-            };
-            let mut output = match result_rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-                Ok(Ok(Ok(output))) => output,
-                Ok(Ok(Err(error))) => sharkql_mcp::ToolOutput {
-                    text: error.to_string(),
-                    is_error: true,
-                },
-                Ok(Err(_)) => sharkql_mcp::ToolOutput {
-                    text: format!("MCP tool `{name}` panicked; conversation recovered"),
-                    is_error: true,
-                },
-                Err(RecvTimeoutError::Timeout) => sharkql_mcp::ToolOutput {
-                    text: format!("MCP tool `{name}` timed out after {timeout_secs}s"),
-                    is_error: true,
-                },
-                Err(RecvTimeoutError::Disconnected) => sharkql_mcp::ToolOutput {
-                    text: format!("MCP tool `{name}` stopped unexpectedly"),
-                    is_error: true,
-                },
+                let timeout_secs = 15;
+                match result_rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+                    Ok(Ok(Ok(output))) => output,
+                    Ok(Ok(Err(error))) => sharkql_mcp::ToolOutput {
+                        text: error.to_string(),
+                        is_error: true,
+                    },
+                    Ok(Err(_)) => sharkql_mcp::ToolOutput {
+                        text: format!("MCP tool `{name}` panicked; conversation recovered"),
+                        is_error: true,
+                    },
+                    Err(RecvTimeoutError::Timeout) => sharkql_mcp::ToolOutput {
+                        text: format!("MCP tool `{name}` timed out after {timeout_secs}s"),
+                        is_error: true,
+                    },
+                    Err(RecvTimeoutError::Disconnected) => sharkql_mcp::ToolOutput {
+                        text: format!("MCP tool `{name}` stopped unexpectedly"),
+                        is_error: true,
+                    },
+                }
             };
             log::info!(
                 "AI tool {name} finished in {} ms (error={})",

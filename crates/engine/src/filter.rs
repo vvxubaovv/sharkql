@@ -660,9 +660,15 @@ impl Compiler {
             "dns.qry.name" => Ok("dns_qname IS NOT NULL".into()),
             "tls.handshake.extensions_server_name" => Ok("tls_sni IS NOT NULL".into()),
             "eth.addr" => Ok("(eth_src IS NOT NULL OR eth_dst IS NOT NULL)".into()),
-            _ => self
-                .simple_column(field)
-                .map(|col| format!("{col} IS NOT NULL")),
+            _ => {
+                if is_generic_protocol_name(field) {
+                    self.params
+                        .push(Value::Text(format!(":{}:", field.to_ascii_lowercase())));
+                    return Ok("contains(protocols, ?)".into());
+                }
+                self.simple_column(field)
+                    .map(|col| format!("{col} IS NOT NULL"))
+            }
         }
     }
 
@@ -1086,6 +1092,15 @@ fn is_protocol(field: &str) -> bool {
     )
 }
 
+fn is_generic_protocol_name(field: &str) -> bool {
+    !field.is_empty()
+        && !matches!(field, "info" | "true" | "false")
+        && !field.contains(['.', ':', '/'])
+        && field
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
 fn analysis_column(field: &str) -> Option<&'static str> {
     match field {
         "tcp.analysis.retransmission" => Some("tcp_retransmission"),
@@ -1195,6 +1210,16 @@ mod tests {
     #[test]
     fn rejects_unknown_field() {
         assert!(compile("ip.srx == 1.2.3.4").is_err());
+    }
+
+    #[test]
+    fn compiles_bare_protocol_names_locally() {
+        let compiled = compile("mysql").unwrap();
+        assert_eq!(compiled.sql, "contains(protocols, ?)");
+        assert_eq!(compiled.params, vec![Value::Text(":mysql:".into())]);
+        assert!(compile("MYSQL && tcp.port == 3306").is_ok());
+        let info = compile("info").unwrap();
+        assert_eq!(info.sql, "info IS NOT NULL");
     }
 
     #[test]

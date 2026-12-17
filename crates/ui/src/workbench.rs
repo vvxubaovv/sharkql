@@ -1,12 +1,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Disableable, Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::*;
@@ -263,6 +266,10 @@ pub struct WorkbenchView {
     query_ms: u64,
     querying: bool,
     query_generation: u64,
+    query_started_at: Option<Instant>,
+    query_elapsed_ms: u64,
+    query_cancel: Option<Arc<AtomicBool>>,
+    query_cancelling: bool,
     sort: Option<PacketSort>,
     pending_filter: Option<String>,
     pending_tshark_path: Option<String>,
@@ -422,6 +429,10 @@ impl WorkbenchView {
             query_ms: 0,
             querying: false,
             query_generation: 0,
+            query_started_at: None,
+            query_elapsed_ms: 0,
+            query_cancel: None,
+            query_cancelling: false,
             sort: None,
             pending_filter: None,
             pending_tshark_path: None,
@@ -674,7 +685,7 @@ impl WorkbenchView {
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.query_generation = self.query_generation.saturating_add(1);
-        self.querying = false;
+        self.stop_active_query();
         self.detail_open = true;
         self.error = None;
         self.warning = None;
@@ -758,6 +769,9 @@ impl WorkbenchView {
     }
 
     fn toggle_sort(&mut self, column: PacketSortColumn, cx: &mut Context<Self>) {
+        if self.querying {
+            return;
+        }
         log::info!("packet sort column={column:?}");
         self.sort = Some(match self.sort {
             Some(current) if current.column == column => PacketSort {
@@ -807,7 +821,31 @@ impl WorkbenchView {
         }
     }
 
+    fn stop_active_query(&mut self) {
+        if let Some(cancel) = self.query_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.querying = false;
+        self.query_cancelling = false;
+        self.query_started_at = None;
+        self.query_elapsed_ms = 0;
+    }
+
+    fn cancel_query(&mut self, cx: &mut Context<Self>) {
+        if !self.querying || self.query_cancelling {
+            return;
+        }
+        if let Some(cancel) = &self.query_cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.query_cancelling = true;
+        cx.notify();
+    }
+
     fn start_query(&mut self, cx: &mut Context<Self>) {
+        if self.querying {
+            return;
+        }
         if self.importing {
             self.querying = false;
             return;
@@ -822,6 +860,11 @@ impl WorkbenchView {
         let query_for_history = query.clone();
         self.query_generation = self.query_generation.saturating_add(1);
         let generation = self.query_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.query_cancel = Some(cancel.clone());
+        self.query_cancelling = false;
+        self.query_started_at = Some(Instant::now());
+        self.query_elapsed_ms = 0;
         self.querying = true;
         self.packet_page_loading = None;
         self.packet_page_queue.clear();
@@ -830,15 +873,31 @@ impl WorkbenchView {
         let preview = self.capture.filter_sql(&query).ok();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { capture.query_sorted(&query, 0, PACKET_PAGE_SIZE, sort) },
-                )
+                .background_spawn(async move {
+                    capture.query_sorted_cancellable(
+                        &query,
+                        0,
+                        PACKET_PAGE_SIZE,
+                        sort,
+                        cancel,
+                    )
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.query_generation != generation {
                     return;
                 }
+                let cancelled = this.query_cancelling;
                 this.querying = false;
+                this.query_cancelling = false;
+                this.query_cancel = None;
+                this.query_started_at = None;
+                this.query_elapsed_ms = 0;
+                if cancelled {
+                    this.error = None;
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(result) => {
                         this.clear_packet_pages();
@@ -880,10 +939,37 @@ impl WorkbenchView {
             .ok();
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let running = this
+                    .update(cx, |this, cx| {
+                        if !this.querying || this.query_generation != generation {
+                            return false;
+                        }
+                        this.query_elapsed_ms = this
+                            .query_started_at
+                            .map(|started| started.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !running {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.notify();
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.querying {
+            return;
+        }
         self.filter_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
@@ -1249,7 +1335,7 @@ impl WorkbenchView {
 
     fn close_capture(&mut self, cx: &mut Context<Self>) {
         self.query_generation = self.query_generation.saturating_add(1);
-        self.querying = false;
+        self.stop_active_query();
         self.detail_open = false;
         if let Err(error) = self.capture.close() {
             self.error = Some(error.to_string());
@@ -1500,8 +1586,9 @@ impl WorkbenchView {
                                 state.set_value(apply_text.clone(), window, cx);
                                 state.focus(window, cx);
                             });
+                            this.filter_suggestions_suppressed = true;
                             this.filter_history_open = false;
-                            this.apply_filter(cx);
+                            cx.notify();
                         }))
                         .child(
                             div()
@@ -1651,12 +1738,14 @@ impl WorkbenchView {
                     .child(
                         Button::new("apply")
                             .primary()
+                            .disabled(self.querying)
                             .label(self.i18n.t("action.apply"))
                             .on_click(cx.listener(|this, _, _window, cx| this.apply_filter(cx))),
                     )
                     .child(
                         Button::new("clear")
                             .outline()
+                            .disabled(self.querying)
                             .label(self.i18n.t("action.clear"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.clear_filter(window, cx)),
@@ -1688,11 +1777,30 @@ impl WorkbenchView {
                     )
                 })
                 .when(self.querying && !self.importing, |el| {
+                    let label = if self.query_cancelling {
+                        self.i18n.t("status.cancelling")
+                    } else {
+                        self.i18n.t("status.querying")
+                    };
                     el.child(
                         div()
                             .text_color(theme.colors.accent)
-                            .child(self.i18n.t("status.querying")),
+                            .child(format!(
+                                "{label} {:.1}s",
+                                self.query_elapsed_ms as f64 / 1000.0
+                            )),
                     )
+                    .when(!self.query_cancelling, |el| {
+                        el.child(
+                            Button::new("interrupt-query")
+                                .compact()
+                                .outline()
+                                .label(self.i18n.t("action.interrupt"))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.cancel_query(cx)
+                                })),
+                        )
+                    })
                 })
                 .when(!self.importing && !self.querying && self.total > 0, |el| {
                     el.child(
@@ -3621,10 +3729,12 @@ impl Render for WorkbenchView {
             self.tshark_input
                 .update(cx, |state, cx| state.set_value(path, window, cx));
         }
-        if let Some(filter) = self.pending_filter.take() {
-            self.filter_input
-                .update(cx, |state, cx| state.set_value(filter, window, cx));
-            self.start_query(cx);
+        if !self.querying && !self.importing {
+            if let Some(filter) = self.pending_filter.take() {
+                self.filter_input
+                    .update(cx, |state, cx| state.set_value(filter, window, cx));
+                self.start_query(cx);
+            }
         }
         match self.screen {
             Screen::Main => self.render_main(cx),

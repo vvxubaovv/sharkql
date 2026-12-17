@@ -68,6 +68,8 @@ impl I18n {
             (Language::EnUs, "action.back") => "Back",
             (Language::ZhCn, "action.apply") => "应用",
             (Language::EnUs, "action.apply") => "Apply",
+            (Language::ZhCn, "action.interrupt") => "中断",
+            (Language::EnUs, "action.interrupt") => "Interrupt",
             (Language::ZhCn, "action.clear") => "清除",
             (Language::EnUs, "action.clear") => "Clear",
             (Language::ZhCn, "action.copy") => "复制 SQL",
@@ -139,6 +141,8 @@ impl I18n {
             (Language::EnUs, "status.filtered") => "matched",
             (Language::ZhCn, "status.querying") => "正在查询",
             (Language::EnUs, "status.querying") => "Querying",
+            (Language::ZhCn, "status.cancelling") => "正在中断…",
+            (Language::EnUs, "status.cancelling") => "Stopping…",
             (Language::ZhCn, "status.ms") => "ms",
             (Language::EnUs, "status.ms") => "ms",
 

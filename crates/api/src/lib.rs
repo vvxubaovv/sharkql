@@ -3,6 +3,7 @@
 //! The UI depends on this crate, never on the concrete tshark/DuckDB engine.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use async_channel::Sender;
@@ -250,6 +251,14 @@ pub trait CaptureApi: Send + Sync {
         offset: usize,
         limit: usize,
         sort: Option<PacketSort>,
+    ) -> anyhow::Result<QueryResult>;
+    fn query_sorted_cancellable(
+        &self,
+        filter: &str,
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+        cancel: Arc<AtomicBool>,
     ) -> anyhow::Result<QueryResult>;
     fn stats(&self) -> anyhow::Result<CaptureStats>;
     fn conversations(

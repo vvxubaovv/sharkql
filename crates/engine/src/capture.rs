@@ -14,7 +14,6 @@ use sharkql_api::{
     CaptureStats, Captures, ConversationRow, ExactDetail, FollowStream, FrameDetail, FrameRow,
     ImportEvent, PacketSort, QueryResult, Settings, StreamProtocol,
 };
-use wait_timeout::ChildExt;
 
 use crate::filter::{self, CompiledFilter, FilterError};
 use crate::store::Store;
@@ -219,20 +218,9 @@ impl Dissector {
             buffer
         });
 
-        let status = child.wait_timeout(Duration::from_secs(15))?;
-        let timed_out = status.is_none();
-        if timed_out {
-            let _ = child.kill();
-        }
-        let status = match status {
-            Some(status) => status,
-            None => child.wait()?,
-        };
+        let status = child.wait()?;
         let stdout = stdout_thread.join().unwrap_or_default();
         let stderr = stderr_thread.join().unwrap_or_default();
-        if timed_out {
-            return Err(anyhow!("tshark PDML timed out after 15s"));
-        }
         if !status.success() {
             return Err(anyhow!(
                 "tshark PDML failed ({}): {}",
@@ -248,7 +236,12 @@ impl Dissector {
 
     /// Evaluate any tshark-supported display filter against a pcapng file and
     /// return the 1-based frame numbers that matched.
-    pub fn filter_frame_numbers(&self, pcap: &Path, filter: &str) -> Result<Vec<u64>> {
+    pub fn filter_frame_numbers(
+        &self,
+        pcap: &Path,
+        filter: &str,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Vec<u64>> {
         let tshark = self
             .path
             .as_deref()
@@ -300,20 +293,21 @@ impl Dissector {
             buffer
         });
 
-        let status = child.wait_timeout(Duration::from_secs(60))?;
-        let timed_out = status.is_none();
-        if timed_out {
-            let _ = child.kill();
-        }
-        let status = match status {
-            Some(status) => status,
-            None => child.wait()?,
+        let status = loop {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(anyhow!("query cancelled"));
+            }
+            match child.try_wait()? {
+                Some(status) => break status,
+                None => std::thread::sleep(Duration::from_millis(25)),
+            }
         };
         let stdout = stdout_thread.join().unwrap_or_default();
         let stderr = stderr_thread.join().unwrap_or_default();
-        if timed_out {
-            return Err(anyhow!("tshark display filter timed out after 60s"));
-        }
         let mut frames = Vec::new();
         for line in String::from_utf8_lossy(&stdout).lines() {
             for value in line.split(',') {
@@ -799,6 +793,7 @@ impl CaptureManager {
         offset: usize,
         limit: usize,
         sort: Option<PacketSort>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<QueryResult> {
         let started = Instant::now();
         let dissector = self.dissector.read().clone();
@@ -816,6 +811,12 @@ impl CaptureManager {
             .lock()
             .clone()
             .ok_or_else(|| anyhow!("no capture is open"))?;
+        if cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::SeqCst))
+        {
+            return Err(anyhow!("query cancelled"));
+        }
         let cached_frame_nos = self
             .external_matches
             .lock()
@@ -825,7 +826,14 @@ impl CaptureManager {
         if let Some(frame_nos) = cached_frame_nos {
             let mut result = self
                 .store
-                .query_external(&frame_nos, offset, limit, sort, filter)?;
+                .query_external_with_cancel(
+                    &frame_nos,
+                    offset,
+                    limit,
+                    sort,
+                    filter,
+                    cancel.as_ref(),
+                )?;
             result.elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(result);
         }
@@ -876,8 +884,14 @@ impl CaptureManager {
             }
         }
 
+        if cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::SeqCst))
+        {
+            return Err(anyhow!("query cancelled"));
+        }
         let matches = if let Some(path) = temp_path.as_ref() {
-            dissector.filter_frame_numbers(path, filter)?
+            dissector.filter_frame_numbers(path, filter, cancel.as_ref())?
         } else {
             if !source.is_file() {
                 return Err(anyhow!(
@@ -888,7 +902,7 @@ impl CaptureManager {
             // db frame_no is the tshark frame number (falling back to import
             // order only when a source is malformed), so tshark's matched
             // frame numbers can be intersected directly with stored rows.
-            dissector.filter_frame_numbers(&source, filter)?
+            dissector.filter_frame_numbers(&source, filter, cancel.as_ref())?
         };
         let mut seen = HashSet::new();
         let mut frame_nos = Vec::new();
@@ -921,9 +935,36 @@ impl CaptureManager {
         }
         let mut result = self
             .store
-            .query_external(&frame_nos, offset, limit, sort, filter)?;
+            .query_external_with_cancel(
+                &frame_nos,
+                offset,
+                limit,
+                sort,
+                filter,
+                cancel.as_ref(),
+            )?;
         result.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(result)
+    }
+
+    fn run_query_sorted(
+        &self,
+        filter: &str,
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<QueryResult> {
+        match self.filter.compile(filter) {
+            Ok(compiled) => self.store.query_sorted_with_cancel(
+                &compiled,
+                offset,
+                limit,
+                sort,
+                cancel.as_ref(),
+            ),
+            Err(_) => self.query_external(filter, offset, limit, sort, cancel),
+        }
     }
 
     fn cache_path(&self, source: &Path) -> PathBuf {
@@ -1157,10 +1198,18 @@ impl sharkql_api::CaptureApi for CaptureManager {
         limit: usize,
         sort: Option<PacketSort>,
     ) -> Result<QueryResult> {
-        match self.filter.compile(filter) {
-            Ok(compiled) => self.store.query_sorted(&compiled, offset, limit, sort),
-            Err(_) => self.query_external(filter, offset, limit, sort),
-        }
+        self.run_query_sorted(filter, offset, limit, sort, None)
+    }
+
+    fn query_sorted_cancellable(
+        &self,
+        filter: &str,
+        offset: usize,
+        limit: usize,
+        sort: Option<PacketSort>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<QueryResult> {
+        self.run_query_sorted(filter, offset, limit, sort, Some(cancel))
     }
 
     fn detail(&self, frame_no: i64) -> Result<FrameDetail> {

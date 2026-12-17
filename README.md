@@ -52,9 +52,9 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 文件导入（`pcap` / `pcapng`），tshark 自动发现；不支持实时抓包（按确认放 M5）。
 - 包列表（虚拟列表）、选中包详情（按 EK layers 分组）、状态栏。
 - 包列表分页加载：每页 256 帧，按可见区域按需加载并预取前后页，离开可见窗口的页会释放；可无限滚动到最后一帧，不再受 20000 帧限制。
-- 过滤器：`ip.addr` / CIDR、`tcp.port` / `udp.port`、`tcp.stream`、`tcp.flags.*` / `tcp.flags.reset`、`tcp.analysis.retransmission` / `fast_retransmission` / `spurious_retransmission` / `out_of_order` / `flags`、`http.request.method`、`dns.qry.name`、`frame contains 47:45:54`、`tcp contains ...`、`frame.time_relative <= 0.1`、`!(arp || icmp)` 等；错误显示在过滤栏。
+- 过滤器：`ip.addr` / CIDR、`tcp.port` / `udp.port`、`tcp.stream`、`tcp.flags.*` / `tcp.flags.reset`、`tcp.analysis.retransmission` / `fast_retransmission` / `spurious_retransmission` / `out_of_order` / `flags`、`http.request.method`、`dns.qry.name`、`frame contains 47:45:54`、`tcp contains ...`、`frame.time_relative <= 0.1`、`!(arp || icmp)` 等；错误显示在过滤栏。 裸协议名（如 `mysql`、`quic`、`json`）直接查询数据库中的协议列表，不再调用 tshark。
 - 显示过滤器应用后展示参数已内联的等价 SQL，并支持一键复制；SQL 查询模式已移除。
-- 过滤器输入支持回车直接应用；输入字段前缀时显示语法提示（如 `i` 提示 `ip`，`ip.` 提示 `ip.addr` 等）并可点击补全；最近成功的过滤器自动保存为历史下拉列表，支持点击复用和逐条删除。
+- 过滤器输入支持回车直接应用；输入字段前缀时显示语法提示（如 `i` 提示 `ip`，`ip.` 提示 `ip.addr` 等）并可点击补全；最近成功的过滤器自动保存为历史下拉列表，点击历史只填入输入框、不立即应用，支持逐条删除。应用过滤时同一时间只运行一个查询，可查看实时耗时并点击「中断」取消；tshark 后台解析不再设置超时。
 - 任意 tshark 显示字段过滤：DuckDB 可直接表达的字段继续走 SQL；其余简单单协议正向过滤器先按协议统计候选帧：不超过 20000 帧时从数据库 raw 生成临时 pcapng，超过 20000 帧或表达式含 OR/NOT/混合协议等复杂条件时直接对原始抓包文件执行 tshark；匹配帧号再回 DuckDB 排序分页。不新增数据库字段、不增大数据库；原始抓包文件缺失时，需要原文件的路径会明确报错。
 - tshark 外部过滤的匹配帧号会缓存（只缓存帧号，不缓存帧行），翻页时复用同一匹配集合，避免每页重跑 tshark。
 - 字节视图：始终显示完整帧的 Hex + ASCII；选中精确树中的协议/字段后，对应 `pos/size` 字节用橙色高亮。

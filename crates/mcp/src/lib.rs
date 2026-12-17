@@ -247,23 +247,26 @@ impl McpTools {
             });
         }
 
-        // Filters for fields that are supplied by an on-demand tshark pass can
-        // legitimately take longer than ordinary DuckDB queries.
-        let timeout_secs = if matches!(name, "packet_query" | "filter_check") {
-            75
-        } else {
-            12
-        };
-        let result = match result_rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-            Ok(Ok(text)) => Ok(text),
-            Ok(Err(error)) => Err(error),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err(anyhow!(
-                    "tool `{name}` timed out after {timeout_secs}s"
-                ))
+        // Fields supplied by an on-demand tshark pass may take arbitrarily
+        // long on large captures; never turn a slow but successful dissection
+        // into a tool timeout.
+        let result = if matches!(name, "packet_query" | "filter_check") {
+            match result_rx.recv() {
+                Ok(Ok(text)) => Ok(text),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(anyhow!("tool `{name}` stopped unexpectedly")),
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(anyhow!("tool `{name}` stopped unexpectedly"))
+        } else {
+            let timeout_secs = 12;
+            match result_rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+                Ok(Ok(text)) => Ok(text),
+                Ok(Err(error)) => Err(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    Err(anyhow!("tool `{name}` timed out after {timeout_secs}s"))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(anyhow!("tool `{name}` stopped unexpectedly"))
+                }
             }
         };
         let output = match result {

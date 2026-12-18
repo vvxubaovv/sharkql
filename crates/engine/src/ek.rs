@@ -413,21 +413,78 @@ pub fn parse_layers(layers: &Value, fallback_frame_no: i64) -> Option<FrameRow> 
 
 /// Build a display tree from an EK `layers` object.
 pub fn detail_from_layers(frame_no: i64, layers: &Value) -> sharkql_api::FrameDetail {
-    let order = [
-        "frame", "eth", "ip", "ipv6", "tcp", "udp", "http", "dns", "tls", "arp", "icmp",
-    ];
+    let mut order = Vec::<String>::new();
+    let push_layer = |order: &mut Vec<String>, name: &str| {
+        if layers.get(name).is_some_and(Value::is_object)
+            && !order.iter().any(|existing| existing == name)
+        {
+            order.push(name.to_string());
+        }
+    };
+
+    // EK emits protocol layers as an unordered JSON object. Use the wire
+    // order tshark recorded in frame.protocols so protocol trees such as
+    // ETH / IP / TCP / MySQL stay in their natural order. The fallback list
+    // below keeps the familiar ordering when frame.protocols is unavailable.
+    push_layer(&mut order, "frame");
+    if let Some(protocols) = layers
+        .get("frame")
+        .and_then(|frame| frame.get("frame_frame_protocols"))
+        .and_then(Value::as_str)
+    {
+        for protocol in protocols.split(':') {
+            if protocol.is_empty() || protocol == "ethertype" || protocol == "frame" {
+                continue;
+            }
+            if layers.get(protocol).is_some_and(Value::is_object) {
+                push_layer(&mut order, protocol);
+                continue;
+            }
+            let normalized = protocol.replace('-', "_").replace('.', "_");
+            let matched = layers.as_object().and_then(|object| {
+                object.iter().find_map(|(key, value)| {
+                    (value.is_object()
+                        && !key.ends_with("_raw")
+                        && key.replace('-', "_").replace('.', "_") == normalized)
+                        .then(|| key.clone())
+                })
+            });
+            if let Some(key) = matched {
+                push_layer(&mut order, &key);
+            }
+        }
+    }
+    for name in [
+        "frame", "eth", "null", "ip", "ipv6", "tcp", "udp", "http", "dns", "tls", "mysql",
+        "arp", "icmp",
+    ] {
+        push_layer(&mut order, name);
+    }
+    let mut remaining: Vec<&String> = layers
+        .as_object()
+        .map(|object| {
+            object
+                .keys()
+                .filter(|key| !key.ends_with("_raw") && !order.contains(key))
+                .collect()
+        })
+        .unwrap_or_default();
+    remaining.sort();
+    for key in remaining {
+        push_layer(&mut order, key);
+    }
     let mut result = Vec::new();
 
     for layer_name in order {
-        let Some(object) = layers.get(layer_name).and_then(Value::as_object) else {
+        let Some(object) = layers.get(&layer_name).and_then(Value::as_object) else {
             continue;
         };
         let mut fields = Vec::new();
         for (key, value) in object {
-            if key == "text" || key == "_ws_expert" {
+            if key == "text" || key == "_ws_expert" || key.ends_with("_raw") {
                 continue;
             }
-            let name = normalize_field(layer_name, key);
+            let name = normalize_field(&layer_name, key);
             let label = field_label(&name);
             let value = render_value(value);
             if value.is_empty() {
@@ -441,7 +498,7 @@ pub fn detail_from_layers(frame_no: i64, layers: &Value) -> sharkql_api::FrameDe
         }
         if !fields.is_empty() {
             result.push(sharkql_api::DetailLayer {
-                name: layer_name.to_string(),
+                name: layer_name,
                 fields,
             });
         }
@@ -512,6 +569,124 @@ mod tests {
         assert!(row.tcp_fast_retransmission);
         assert!(!row.tcp_spurious_retransmission);
     }
+
+    #[test]
+    fn detail_tree_includes_mysql_fields_and_follows_wire_order() {
+        let layers = json!({
+            "frame": {
+                "frame_frame_number": "4",
+                "frame_frame_protocols": "eth:ethertype:ip:tcp:mysql"
+            },
+            "eth": {"eth_eth_src": "66:77:88:99:aa:bb"},
+            "ip": {"ip_ip_src": "192.168.1.10"},
+            "tcp": {
+                "tcp_tcp_srcport": "3306",
+                "tcp_tcp_srcport_raw": "0cea"
+            },
+            "mysql": {
+                "mysql_mysql_packet_number": "0",
+                "mysql_mysql_packet_number_raw": "00",
+                "mysql_mysql_command": "3",
+                "mysql_mysql_query": "SET NAMES utf8mb4"
+            }
+        });
+
+        let detail = detail_from_layers(4, &layers);
+        let names: Vec<&str> = detail.layers.iter().map(|layer| layer.name.as_str()).collect();
+        assert_eq!(names, ["frame", "eth", "ip", "tcp", "mysql"]);
+        let mysql = detail
+            .layers
+            .iter()
+            .find(|layer| layer.name == "mysql")
+            .expect("MySQL protocol layer");
+        let query = mysql
+            .fields
+            .iter()
+            .find(|field| field.name == "mysql.query")
+            .expect("decoded MySQL query field");
+        assert_eq!(query.label, "Query");
+        assert_eq!(query.value, "SET NAMES utf8mb4");
+        assert!(mysql
+            .fields
+            .iter()
+            .all(|field| !field.name.ends_with(".raw")));
+    }
+
+    #[test]
+    fn detail_tree_keeps_unknown_protocol_layers() {
+        let layers = json!({
+            "frame": {"frame_frame_protocols": "eth:ethertype:ip:tcp:redis"},
+            "ip": {"ip_ip_src": "192.168.1.10"},
+            "redis": {"redis_redis_command": "GET key"}
+        });
+        let detail = detail_from_layers(8, &layers);
+        let names: Vec<&str> = detail.layers.iter().map(|layer| layer.name.as_str()).collect();
+        assert_eq!(names, ["frame", "ip", "redis"]);
+        assert_eq!(detail.layers[2].fields[0].name, "redis.command");
+        assert_eq!(detail.layers[2].fields[0].value, "GET key");
+    }
+
+    #[test]
+    fn detail_tree_is_protocol_agnostic() {
+        let cases = [
+            (
+                "eth:ethertype:ip:udp:nbns",
+                "nbns",
+                json!({"nbns_nbns_name": "HOST<00>"}),
+                "nbns.name",
+                "HOST<00>",
+            ),
+            (
+                "eth:ethertype:arp",
+                "arp",
+                json!({"arp_arp_opcode": "2"}),
+                "arp.opcode",
+                "2",
+            ),
+            (
+                "eth:ethertype:ip:tcp:tls",
+                "tls",
+                json!({"tls_tls_record_length": "34"}),
+                "tls.record.length",
+                "34",
+            ),
+            (
+                "eth:ethertype:ip:udp:ssdp",
+                "ssdp",
+                json!({"ssdp_ssdp_location": "http://192.168.1.1/desc.xml"}),
+                "ssdp.location",
+                "http://192.168.1.1/desc.xml",
+            ),
+            (
+                "eth:ethertype:ip:udp:mdns",
+                "mdns",
+                json!({"mdns_mdns_name": "printer.local"}),
+                "mdns.name",
+                "printer.local",
+            ),
+        ];
+
+        for (protocols, layer, fields, expected_name, expected_value) in cases {
+            let layers = json!({
+                "frame": {"frame_frame_protocols": protocols},
+                (layer): fields,
+            });
+            let detail = detail_from_layers(1, &layers);
+            let names: Vec<&str> = detail.layers.iter().map(|item| item.name.as_str()).collect();
+            assert_eq!(names, ["frame", layer], "protocols {protocols}");
+            let field = detail
+                .layers
+                .iter()
+                .find(|item| item.name == layer)
+                .and_then(|item| {
+                    item.fields
+                        .iter()
+                        .find(|field| field.name == expected_name)
+                })
+                .unwrap_or_else(|| panic!("missing {expected_name} in {protocols}"));
+            assert_eq!(field.value, expected_value);
+        }
+    }
 }
 
 fn normalize_field(layer: &str, key: &str) -> String {
@@ -554,6 +729,15 @@ fn field_label(name: &str) -> String {
         "http.host" => "Host".into(),
         "http.request.uri" => "Request URI".into(),
         "http.response.code" => "Status Code".into(),
+        "mysql.query" => "Query".into(),
+        "mysql.command" => "Command".into(),
+        "mysql.packet.length" => "Packet Length".into(),
+        "mysql.packet.number" => "Packet Number".into(),
+        "mysql.server.version" => "Server Version".into(),
+        "mysql.thread.id" => "Thread ID".into(),
+        "mysql.auth.plugin" => "Auth Plugin".into(),
+        "mysql.response.code" => "Response Code".into(),
+        "mysql.user" => "User".into(),
         "dns.qry.name" => "Query Name".into(),
         "dns.qry.type" => "Query Type".into(),
         "frame.number" => "Frame Number".into(),

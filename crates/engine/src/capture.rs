@@ -127,8 +127,9 @@ impl Dissector {
         self.error.as_deref()
     }
 
-    /// Run tshark's EK output for a one-frame pcap and return its layers tree.
-    pub fn ek_layers(&self, pcap: &Path) -> Result<serde_json::Value> {
+    /// Run tshark's EK output for a pcap and return the selected frame's
+    /// layers tree. The pcap may contain surrounding conversation frames.
+    pub fn ek_layers(&self, pcap: &Path, frame_number: Option<usize>) -> Result<serde_json::Value> {
         let tshark = self.path.as_deref().ok_or_else(|| {
             anyhow!(self
                 .error
@@ -139,7 +140,13 @@ impl Dissector {
         command
             .arg("-n")
             .arg("-r")
-            .arg(pcap)
+            .arg(pcap);
+        if let Some(frame_number) = frame_number {
+            command
+                .arg("-Y")
+                .arg(format!("frame.number == {frame_number}"));
+        }
+        command
             .arg("-T")
             .arg("ek")
             .arg("-x")
@@ -175,8 +182,8 @@ impl Dissector {
         Err(anyhow!("tshark detail returned no layers"))
     }
 
-    /// Run tshark's PDML output for a one-frame pcap.
-    pub fn pdml(&self, pcap: &Path) -> Result<String> {
+    /// Run tshark's PDML output for the selected frame in a context pcap.
+    pub fn pdml(&self, pcap: &Path, frame_number: Option<usize>) -> Result<String> {
         let tshark = self.path.as_deref().ok_or_else(|| {
             anyhow!(self
                 .error
@@ -187,7 +194,13 @@ impl Dissector {
         command
             .arg("-n")
             .arg("-r")
-            .arg(pcap)
+            .arg(pcap);
+        if let Some(frame_number) = frame_number {
+            command
+                .arg("-Y")
+                .arg(format!("frame.number == {frame_number}"));
+        }
+        command
             .arg("-T")
             .arg("pdml")
             .env("LC_ALL", "C")
@@ -802,6 +815,39 @@ impl CaptureManager {
         })
     }
 
+    fn detail_context_pcap(
+        &self,
+        frame_no: i64,
+        prefix: &str,
+        selected_raw: &[u8],
+        selected_ts_epoch_ns: i64,
+        selected_encap_type: u16,
+    ) -> Result<(tempfile::NamedTempFile, usize)> {
+        let mut frames = self.store.detail_context(frame_no).unwrap_or_default();
+        let includes_selected = frames.last().is_some_and(|(raw, ts, _)| {
+            raw == selected_raw && *ts == selected_ts_epoch_ns
+        });
+        if !includes_selected {
+            frames = vec![(
+                selected_raw.to_vec(),
+                selected_ts_epoch_ns,
+                selected_encap_type,
+            )];
+        }
+        let mut pcap = pcap_header(pcap_linktype(frames[0].2));
+        for (raw, ts_epoch_ns, _) in &frames {
+            append_pcap_frame(&mut pcap, *ts_epoch_ns, raw);
+        }
+        let temp = tempfile::Builder::new()
+            .prefix(prefix)
+            .suffix(".pcap")
+            .tempfile()
+            .context("create detail context pcap")?;
+        std::fs::write(temp.path(), pcap).context("write detail context pcap")?;
+        let frame_count = frames.len();
+        Ok((temp, frame_count))
+    }
+
     fn query_external(
         &self,
         filter: &str,
@@ -1238,15 +1284,15 @@ impl sharkql_api::CaptureApi for CaptureManager {
         if raw.is_empty() {
             return Ok(detail);
         }
-        let pcap = build_pcap(pcap_linktype(encap_type), ts_epoch_ns, &raw);
-        let temp = tempfile::Builder::new()
-            .prefix("sharkql-detail-")
-            .suffix(".pcap")
-            .tempfile()
-            .context("create detail temp pcap")?;
-        std::fs::write(temp.path(), pcap).context("write detail temp pcap")?;
+        let (temp, context_frames) = self.detail_context_pcap(
+            frame_no,
+            "sharkql-detail-",
+            &raw,
+            ts_epoch_ns,
+            encap_type,
+        )?;
         let dissector = self.dissector.read().clone();
-        let layers = dissector.ek_layers(temp.path())?;
+        let layers = dissector.ek_layers(temp.path(), Some(context_frames))?;
         let mut loaded = crate::ek::detail_from_layers(frame_no, &layers);
         loaded.raw = raw;
         Ok(loaded)
@@ -1277,15 +1323,15 @@ impl sharkql_api::CaptureApi for CaptureManager {
 
     fn exact_detail(&self, frame_no: i64) -> Result<ExactDetail> {
         let (raw, ts_epoch_ns, encap_type) = self.store.frame_info(frame_no)?;
-        let pcap = build_pcap(pcap_linktype(encap_type), ts_epoch_ns, &raw);
-        let temp = tempfile::Builder::new()
-            .prefix("sharkql-pdml-")
-            .suffix(".pcap")
-            .tempfile()
-            .context("create PDML temp pcap")?;
-        std::fs::write(temp.path(), pcap).context("write PDML temp pcap")?;
+        let (temp, context_frames) = self.detail_context_pcap(
+            frame_no,
+            "sharkql-pdml-",
+            &raw,
+            ts_epoch_ns,
+            encap_type,
+        )?;
         let dissector = self.dissector.read().clone();
-        let xml = dissector.pdml(temp.path())?;
+        let xml = dissector.pdml(temp.path(), Some(context_frames))?;
         crate::pdml::parse(&xml, frame_no, raw)
     }
 
@@ -1332,8 +1378,8 @@ pub(crate) fn pcap_linktype(encap_type: u16) -> u32 {
     }
 }
 
-fn build_pcap(linktype: u32, ts_epoch_ns: i64, raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + 16 + raw.len());
+fn pcap_header(linktype: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
     out.extend_from_slice(&0xA1B2C3D4u32.to_le_bytes()); // little-endian microsecond pcap
     out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&4u16.to_le_bytes());
@@ -1341,7 +1387,10 @@ fn build_pcap(linktype: u32, ts_epoch_ns: i64, raw: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
     out.extend_from_slice(&262_144u32.to_le_bytes()); // snaplen
     out.extend_from_slice(&linktype.to_le_bytes());
+    out
+}
 
+fn append_pcap_frame(out: &mut Vec<u8>, ts_epoch_ns: i64, raw: &[u8]) {
     let secs = ts_epoch_ns.div_euclid(1_000_000_000);
     let usecs = ts_epoch_ns.rem_euclid(1_000_000_000) / 1_000;
     out.extend_from_slice(&(secs as u32).to_le_bytes());
@@ -1349,7 +1398,6 @@ fn build_pcap(linktype: u32, ts_epoch_ns: i64, raw: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     out.extend_from_slice(raw);
-    out
 }
 
 pub struct DissectorPlugin;

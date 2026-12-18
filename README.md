@@ -51,6 +51,7 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 插件：`settings`、`dissector`、`store`、`filter`、`capture-manager`、`i18n`、`workbench`。
 - 文件导入（`pcap` / `pcapng`），tshark 自动发现；不支持实时抓包（按确认放 M5）。
 - 包列表（虚拟列表）、选中包详情（按 EK layers 分组，默认显示）、状态栏；双击帧可显示/关闭包详情。
+- 包详情会带同一 TCP/UDP 流的上下文重新解析，适配 tshark 能识别的各类跨段/有状态协议（HTTP、TLS、MySQL、其他数据库协议等）；EK 回退树按实际协议层动态生成，不再限制协议白名单，并支持协议内嵌协议。
 - 包列表分页加载：每页 256 帧，按可见区域按需加载并预取前后页，离开可见窗口的页会释放；可无限滚动到最后一帧，不再受 20000 帧限制。
 - 过滤器：`ip.addr` / CIDR、`tcp.port` / `udp.port`、`tcp.stream`、`tcp.flags.*` / `tcp.flags.reset`、`tcp.analysis.retransmission` / `fast_retransmission` / `spurious_retransmission` / `out_of_order` / `flags`、`http.request.method`、`dns.qry.name`、`frame contains 47:45:54`、`tcp contains ...`、`frame.time_relative <= 0.1`、`!(arp || icmp)` 等；错误显示在过滤栏。 裸协议名（如 `mysql`、`quic`、`json`）直接查询数据库中的协议列表，不再调用 tshark。
 - 显示过滤器应用后展示参数已内联的等价 SQL，并支持一键复制；SQL 查询模式已移除。

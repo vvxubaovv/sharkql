@@ -690,6 +690,62 @@ impl Store {
         Ok((raw, ts_epoch_ns, encap_type.max(0) as u16))
     }
 
+    /// Return raw frames that give tshark enough TCP/UDP conversation context
+    /// to dissect a selected frame correctly. Stateful dissectors such as
+    /// MySQL must see earlier segments to reassemble a PDU that spans several
+    /// TCP packets. Keep the start of the stream (handshake) and a bounded
+    /// tail ending at the selected frame so large streams stay cheap.
+    pub fn detail_context(&self, frame_no: i64) -> Result<Vec<(Vec<u8>, i64, u16)>> {
+        const HEAD_FRAMES: i64 = 8;
+        const TAIL_FRAMES: i64 = 512;
+        let guard = self.connection.lock();
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("capture store is not open"))?;
+        let streams: Option<(Option<i64>, Option<i64>)> = connection
+            .query_row(
+                "SELECT tcp_stream, udp_stream FROM frames WHERE frame_no = ?",
+                [frame_no],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let Some((tcp_stream, udp_stream)) = streams else {
+            return Ok(Vec::new());
+        };
+        let (stream_column, stream_id) = match (tcp_stream, udp_stream) {
+            (Some(id), _) => ("tcp_stream", id),
+            (None, Some(id)) => ("udp_stream", id),
+            (None, None) => return Ok(Vec::new()),
+        };
+        let sql = format!(
+            "WITH ranked AS ( \
+                SELECT raw, ts_epoch_ns, encap_type, \
+                       row_number() OVER (ORDER BY frame_no) AS rn, \
+                       count(*) OVER () AS total \
+                FROM frames WHERE {stream_column} = ? AND frame_no <= ? \
+                  AND raw IS NOT NULL AND octet_length(raw) > 0 \
+            ) \
+             SELECT raw, ts_epoch_ns, encap_type FROM ranked \
+             WHERE rn <= {HEAD_FRAMES} OR rn > total - {TAIL_FRAMES} \
+             ORDER BY rn"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query([stream_id, frame_no])?;
+        let mut frames = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Some(raw) = row.get::<_, Option<Vec<u8>>>(0)? else {
+                continue;
+            };
+            let ts_epoch_ns: i64 = row.get(1).unwrap_or(0);
+            let encap_type = row
+                .get::<_, Option<i32>>(2)?
+                .unwrap_or(1)
+                .max(0) as u16;
+            frames.push((raw, ts_epoch_ns, encap_type));
+        }
+        Ok(frames)
+    }
+
     pub fn follow_stream(&self, protocol: StreamProtocol, stream_id: i64) -> Result<FollowStream> {
         let stream_column = match protocol {
             StreamProtocol::Tcp => "tcp_stream",

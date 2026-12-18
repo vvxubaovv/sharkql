@@ -379,6 +379,231 @@ impl Dissector {
         events: &Sender<ImportEvent>,
         on_batch: impl FnMut(Vec<FrameRow>) -> Result<()> + Send + 'static,
     ) -> Result<ImportOutcome> {
+        match crate::raw_frames::CaptureFrameReader::open(path) {
+            Ok(raw_frames) => self.import_file_fields(path, events, raw_frames, on_batch),
+            Err(error) => {
+                log::warn!(
+                    "fast capture reader unavailable for {}: {error}; falling back to EK import",
+                    path.display()
+                );
+                self.import_file_ek(path, events, on_batch)
+            }
+        }
+    }
+
+    fn import_file_fields(
+        &self,
+        path: &Path,
+        events: &Sender<ImportEvent>,
+        mut raw_frames: crate::raw_frames::CaptureFrameReader,
+        on_batch: impl FnMut(Vec<FrameRow>) -> Result<()> + Send + 'static,
+    ) -> Result<ImportOutcome> {
+        let tshark = self.path.as_deref().ok_or_else(|| {
+            anyhow!(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "tshark missing".into()))
+        })?;
+
+        let total_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let _ = events.try_send(ImportEvent::Started {
+            path: path.display().to_string(),
+        });
+        let _ = events.try_send(ImportEvent::Progress {
+            frames: 0,
+            bytes: 0,
+            total_bytes,
+        });
+
+        let mut command = Command::new(tshark);
+        command
+            .arg("-n")
+            .arg("-r")
+            .arg(path)
+            .arg("-T")
+            .arg("fields")
+            .arg("-E")
+            .arg("quote=d")
+            .arg("-E")
+            .arg("occurrence=f");
+        for field in crate::fields::FIELD_NAMES {
+            command.arg("-e").arg(field);
+        }
+        command
+            .arg("-o")
+            .arg("tcp.desegment_tcp_streams:FALSE")
+            .arg("-o")
+            .arg("ip.defragment:TRUE")
+            .arg("-o")
+            .arg("tcp.analyze_sequence_numbers:TRUE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+
+        let started = Instant::now();
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("spawn {}", tshark.display()))?;
+
+        let stderr = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.read_to_string(&mut text);
+            }
+            text
+        });
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("tshark stdout is unavailable"))?;
+
+        let worker_count = import_worker_count();
+        log::info!(
+            "importing {} with {worker_count} parser workers (fields)",
+            path.display()
+        );
+        let (work_tx, work_rx) = async_channel::bounded::<(u64, String)>(worker_count * 16);
+        let (result_tx, result_rx) =
+            async_channel::bounded::<(u64, Option<FrameRow>)>(worker_count * 16);
+
+        let reader_thread = std::thread::spawn(move || -> Result<()> {
+            let mut reader = BufReader::new(stdout);
+            let mut sequence = 0u64;
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                if reader.read_until(b'\n', &mut buf)? == 0 {
+                    break;
+                }
+                if buf.iter().all(|byte| byte.is_ascii_whitespace()) {
+                    continue;
+                }
+                sequence += 1;
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                if work_tx.send_blocking((sequence, line)).is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        });
+
+        let mut worker_threads = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let work_rx = work_rx.clone();
+            let result_tx = result_tx.clone();
+            worker_threads.push(std::thread::spawn(move || {
+                while let Ok((sequence, line)) = work_rx.recv_blocking() {
+                    let row = crate::fields::parse_fields_line(&line, sequence as i64);
+                    if result_tx.send_blocking((sequence, row)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(work_rx);
+        drop(result_tx);
+
+        let events_for_collector = events.clone();
+        let collector_thread = std::thread::spawn(move || -> Result<u64> {
+            let mut pending: BTreeMap<u64, Option<FrameRow>> = BTreeMap::new();
+            let mut next_sequence = 1u64;
+            let mut total = 0u64;
+            let mut processed_bytes = 0u64;
+            let mut last_reported = 0u64;
+            let mut batch = Vec::with_capacity(4096);
+            let mut on_batch = on_batch;
+
+            let mut flush_batch = |batch: &mut Vec<FrameRow>| -> Result<()> {
+                if !batch.is_empty() {
+                    on_batch(std::mem::take(batch))?;
+                }
+                Ok(())
+            };
+
+            while let Ok((sequence, row)) = result_rx.recv_blocking() {
+                pending.insert(sequence, row);
+                while let Some(row) = pending.remove(&next_sequence) {
+                    let raw = match raw_frames.next_frame()? {
+                        Some(raw) => raw,
+                        None => {
+                            return Err(anyhow!(
+                                "raw capture ended before tshark frame {next_sequence}"
+                            ))
+                        }
+                    };
+                    next_sequence += 1;
+                    if let Some(mut row) = row {
+                        // The raw bytes are the source of truth for the byte
+                        // view and payload inspection. They should match
+                        // frame.cap_len from tshark.
+                        if row.cap_len <= 0 || row.cap_len as usize != raw.len() {
+                            row.cap_len = raw.len() as i32;
+                        }
+                        row.raw = raw;
+                        total += 1;
+                        processed_bytes += row.cap_len.max(0) as u64;
+                        batch.push(row);
+                        if batch.len() >= 4096 {
+                            flush_batch(&mut batch)?;
+                        }
+                        if total - last_reported >= 256 {
+                            last_reported = total;
+                            let _ = events_for_collector.try_send(ImportEvent::Progress {
+                                frames: total,
+                                bytes: processed_bytes.min(total_bytes),
+                                total_bytes,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut pending_rows: Vec<Option<FrameRow>> = pending.into_values().collect();
+            for row in pending_rows.drain(..) {
+                let Some(raw) = raw_frames.next_frame()? else {
+                    break;
+                };
+                if let Some(mut row) = row {
+                    row.cap_len = raw.len() as i32;
+                    row.raw = raw;
+                    total += 1;
+                    processed_bytes += row.cap_len.max(0) as u64;
+                    batch.push(row);
+                }
+            }
+            flush_batch(&mut batch)?;
+            let _ = events_for_collector.try_send(ImportEvent::Progress {
+                frames: total,
+                bytes: processed_bytes.min(total_bytes),
+                total_bytes,
+            });
+            Ok(total)
+        });
+
+        let reader_result = reader_thread
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("field reader thread panicked")));
+        for worker in worker_threads {
+            let _ = worker.join();
+        }
+        let total = collector_thread
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("field collector thread panicked")))?;
+
+        let status = child.wait()?;
+        let stderr_text = stderr_thread.join().unwrap_or_default();
+        finish_import_outcome(started, path, total, status, stderr_text, reader_result)
+    }
+
+    fn import_file_ek(
+        &self,
+        path: &Path,
+        events: &Sender<ImportEvent>,
+        on_batch: impl FnMut(Vec<FrameRow>) -> Result<()> + Send + 'static,
+    ) -> Result<ImportOutcome> {
         let tshark = self.path.as_deref().ok_or_else(|| {
             anyhow!(self
                 .error
@@ -576,59 +801,82 @@ impl Dissector {
 
         let status = child.wait()?;
         let stderr_text = stderr_thread.join().unwrap_or_default();
-        let detail = diagnostic_summary(&stderr_text);
-        if total == 0 {
-            let reader_detail = match &reader_result {
-                Ok(()) => String::new(),
-                Err(error) => format!("; {error}"),
-            };
-            return Err(anyhow!(
-                "tshark produced no packets ({} ){reader_detail}",
-                if detail.is_empty() {
-                    "no diagnostics"
-                } else {
-                    detail.as_str()
-                }
-            ));
-        }
-
-        let mut warning = None;
-        if let Err(error) = &reader_result {
-            warning = Some(format!(
-                "some packet data could not be read after importing {total} frames: {error}"
-            ));
-        }
-        if !status.success() {
-            let exit = status.code().unwrap_or(-1);
-            warning = Some(match warning {
-                Some(previous) => format!("{previous}; tshark exited with {exit}: {detail}"),
-                None => format!(
-                    "tshark reported damaged or incomplete input after importing {total} readable frames (exit {exit}): {detail}"
-                ),
-            });
-        } else if warning.is_none() && stderr_looks_damaged(&stderr_text) {
-            warning = Some(format!(
-                "tshark reported damaged input after importing {total} readable frames: {detail}"
-            ));
-        }
-
-        if let Some(warning) = &warning {
-            log::warn!(
-                "import warning after {total} frames ({}): {warning}",
-                path.display()
-            );
-        }
-        log::info!(
-            "dissection finished: {total} frames in {} ms ({}){}",
-            started.elapsed().as_millis(),
-            path.display(),
-            if warning.is_some() { " [partial]" } else { "" }
-        );
-        Ok(ImportOutcome {
-            frames: total,
-            warning,
-        })
+        finish_import_outcome(started, path, total, status, stderr_text, reader_result)
     }
+}
+
+fn import_worker_count() -> usize {
+    std::env::var("SHARKQL_IMPORT_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|count| count.get().min(4))
+                .unwrap_or(2)
+        })
+        .clamp(1, 6)
+}
+
+fn finish_import_outcome(
+    started: Instant,
+    path: &Path,
+    total: u64,
+    status: std::process::ExitStatus,
+    stderr_text: String,
+    reader_result: Result<()>,
+) -> Result<ImportOutcome> {
+    let detail = diagnostic_summary(&stderr_text);
+    if total == 0 {
+        let reader_detail = match &reader_result {
+            Ok(()) => String::new(),
+            Err(error) => format!("; {error}"),
+        };
+        return Err(anyhow!(
+            "tshark produced no packets ({} ){reader_detail}",
+            if detail.is_empty() {
+                "no diagnostics"
+            } else {
+                detail.as_str()
+            }
+        ));
+    }
+
+    let mut warning = None;
+    if let Err(error) = &reader_result {
+        warning = Some(format!(
+            "some packet data could not be read after importing {total} frames: {error}"
+        ));
+    }
+    if !status.success() {
+        let exit = status.code().unwrap_or(-1);
+        warning = Some(match warning {
+            Some(previous) => format!("{previous}; tshark exited with {exit}: {detail}"),
+            None => format!(
+                "tshark reported damaged or incomplete input after importing {total} readable frames (exit {exit}): {detail}"
+            ),
+        });
+    } else if warning.is_none() && stderr_looks_damaged(&stderr_text) {
+        warning = Some(format!(
+            "tshark reported damaged input after importing {total} readable frames: {detail}"
+        ));
+    }
+
+    if let Some(warning) = &warning {
+        log::warn!(
+            "import warning after {total} frames ({}): {warning}",
+            path.display()
+        );
+    }
+    log::info!(
+        "dissection finished: {total} frames in {} ms ({}){}",
+        started.elapsed().as_millis(),
+        path.display(),
+        if warning.is_some() { " [partial]" } else { "" }
+    );
+    Ok(ImportOutcome {
+        frames: total,
+        warning,
+    })
 }
 
 fn diagnostic_summary(stderr_text: &str) -> String {

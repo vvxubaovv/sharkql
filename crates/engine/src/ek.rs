@@ -72,7 +72,7 @@ fn parse_hex_bytes(value: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn parse_ip(value: &str) -> Option<(IpAddr, u128)> {
+pub(crate) fn parse_ip(value: &str) -> Option<(IpAddr, u128)> {
     let ip: IpAddr = value.parse().ok()?;
     let number = match ip {
         IpAddr::V4(ip) => u32::from(ip) as u128,
@@ -120,7 +120,7 @@ fn dns_type_name(value: Option<u16>) -> &'static str {
     }
 }
 
-fn make_info(
+pub(crate) fn make_info(
     top_protocol: &str,
     http_method: &str,
     http_uri: &str,

@@ -12,37 +12,39 @@ fn main() {
     init_logging();
     install_panic_hook();
 
-    gpui_kit::application().run(|cx| {
-        gpui_kit::init(cx);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
 
-        let kernel = Kernel::new();
-        let ctx = kernel.context();
-        ctx.plugin(SettingsPlugin);
-        ctx.plugin(I18nPlugin);
-        ctx.plugin(DissectorPlugin);
-        ctx.plugin(StorePlugin);
-        ctx.plugin(FilterPlugin);
-        ctx.plugin(CapturePlugin);
-        ctx.plugin(McpPlugin);
-        ctx.plugin(WorkbenchPlugin);
-        if let Err(error) = kernel.start() {
-            log::error!("kernel boot failed: {error}");
-        }
-        for diagnostic in kernel.diagnostics() {
-            log::error!("plugin diagnostic: {diagnostic}");
-        }
+            let kernel = Kernel::new();
+            let ctx = kernel.context();
+            ctx.plugin(SettingsPlugin);
+            ctx.plugin(I18nPlugin);
+            ctx.plugin(DissectorPlugin);
+            ctx.plugin(StorePlugin);
+            ctx.plugin(FilterPlugin);
+            ctx.plugin(CapturePlugin);
+            ctx.plugin(McpPlugin);
+            ctx.plugin(WorkbenchPlugin);
+            if let Err(error) = kernel.start() {
+                log::error!("kernel boot failed: {error}");
+            }
+            for diagnostic in kernel.diagnostics() {
+                log::error!("plugin diagnostic: {diagnostic}");
+            }
 
-        let ui_ctx = kernel.context();
-        let initial_path = std::env::args()
-            .nth(1)
-            .map(PathBuf::from)
-            .filter(|path| path.is_file());
-        open_tab_window(&ui_ctx, cx, initial_path).expect("failed to open SharkQL window");
+            let ui_ctx = kernel.context();
+            let initial_path = std::env::args()
+                .nth(1)
+                .map(PathBuf::from)
+                .filter(|path| path.is_file());
+            open_tab_window(&ui_ctx, cx, initial_path).expect("failed to open SharkQL window");
 
-        // The UI owns service handles; keep the kernel (and its effect stack)
-        // alive for the lifetime of the process.
-        std::mem::forget(kernel);
-    });
+            // The UI owns service handles; keep the kernel (and its effect stack)
+            // alive for the lifetime of the process.
+            std::mem::forget(kernel);
+        });
 }
 
 fn log_dir() -> PathBuf {

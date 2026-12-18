@@ -50,7 +50,7 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - `sharkql-kernel`：服务注入、依赖唤醒、LIFO effect、类型化事件、失败隔离。
 - 插件：`settings`、`dissector`、`store`、`filter`、`capture-manager`、`i18n`、`workbench`。
 - 文件导入（`pcap` / `pcapng`），tshark 自动发现；不支持实时抓包（按确认放 M5）。
-- 包列表（虚拟列表）、选中包详情（按 EK layers 分组）、状态栏。
+- 包列表（虚拟列表）、选中包详情（按 EK layers 分组，默认显示）、状态栏；双击帧可显示/关闭包详情。
 - 包列表分页加载：每页 256 帧，按可见区域按需加载并预取前后页，离开可见窗口的页会释放；可无限滚动到最后一帧，不再受 20000 帧限制。
 - 过滤器：`ip.addr` / CIDR、`tcp.port` / `udp.port`、`tcp.stream`、`tcp.flags.*` / `tcp.flags.reset`、`tcp.analysis.retransmission` / `fast_retransmission` / `spurious_retransmission` / `out_of_order` / `flags`、`http.request.method`、`dns.qry.name`、`frame contains 47:45:54`、`tcp contains ...`、`frame.time_relative <= 0.1`、`!(arp || icmp)` 等；错误显示在过滤栏。 裸协议名（如 `mysql`、`quic`、`json`）直接查询数据库中的协议列表，不再调用 tshark。
 - 显示过滤器应用后展示参数已内联的等价 SQL，并支持一键复制；SQL 查询模式已移除。
@@ -60,7 +60,7 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 字节视图：始终显示完整帧的 Hex + ASCII；选中精确树中的协议/字段后，对应 `pos/size` 字节用橙色高亮。
 - Wireshark 精确树：协议行同层显示（Frame、Ethernet、IP、TCP/HTTP），字段缩进一层；默认全部协议折叠，生成精确树期间显示解析状态、不会先展开再收起；展开/折叠只影响该协议的字段，不收起其他协议；点击协议或字段同时选中并按范围高亮字节，15 秒超时保护。
 - 追踪 TCP/UDP 流：右键任意 TCP/UDP 包，在包列表右键菜单中追踪该流；流内容在独立窗口打开，同时主窗口自动应用 `tcp.stream == N` / `udp.stream == N` 过滤器。
-- 包列表右键菜单（浮层）：追踪 TCP/UDP 流；作为过滤器应用源/目的 IP+端口、流、协议、仅 IP、仅端口；复制源/目的地址和帧信息。
+- 包列表右键菜单（浮层）：显示/关闭包详情；追踪 TCP/UDP 流；作为过滤器应用源/目的 IP+端口、流、协议、仅 IP、仅端口；复制源/目的地址和帧信息；带二级菜单的项在最右侧显示 `>` 图标。
 - MCP Server：`127.0.0.1:8787/mcp`，Bearer Token（`%APPDATA%\SharkQL\mcp-token`），工具 `capture_info`、`list_windows`、`switch_window`、`capture_stats`、`conversation_list`、`problem_summary`、`sql_query`、`packet_locate`、`apply_display_filter`、`packet_query`、`packet_get`、`stream_follow`、`filter_check`；全部参数校验、12 秒超时、panic 兜底，输出有上限。
 - 多标签页与多窗口：顶部标签栏支持新建、关闭、切换和用鼠标拖动重排标签页；每个标签页拥有独立的捕获会话、过滤器、分页缓存和 AI 对话。把标签拖出窗口即可拉出新窗口，拖到另一个 SharkQL 窗口上即可合并过去；窗口仅剩一个标签页被拖走时会自动关闭。MCP 的 `list_windows` / `switch_window` 可查看并切换当前前台捕获。
 - stdio bridge：`sharkql-mcp.exe`，把 MCP stdio 客户端桥接到运行中的应用。

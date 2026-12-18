@@ -1526,17 +1526,6 @@ impl WorkbenchView {
             .child(div().flex_1())
             .when(self.capture.current_path().is_some(), |el| {
                 el.child(
-                    Button::new("toggle-detail")
-                        .compact()
-                        .outline()
-                        .label(if self.detail_open {
-                            self.i18n.t("action.hide_detail")
-                        } else {
-                            self.i18n.t("action.detail")
-                        })
-                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_detail(cx))),
-                )
-                .child(
                     Button::new("close-capture")
                         .outline()
                         .label(self.i18n.t("action.close_capture"))
@@ -2058,6 +2047,7 @@ impl WorkbenchView {
         let view = cx.entity().downgrade();
         let i18n = self.i18n.clone();
         let selected = self.selected;
+        let detail_open = self.detail_open;
 
         div()
             .flex_1()
@@ -2172,6 +2162,7 @@ impl WorkbenchView {
                                                             row,
                                                             index,
                                                             selected == Some(index),
+                                                            detail_open,
                                                             &theme,
                                                             &i18n,
                                                             view.clone(),
@@ -4802,6 +4793,7 @@ fn render_packet_row(
     row: &FrameRow,
     index: usize,
     selected: bool,
+    detail_open: bool,
     theme: &Theme,
     i18n: &I18n,
     view: WeakEntity<WorkbenchView>,
@@ -4880,6 +4872,12 @@ fn render_packet_row(
     let copy_info_label = i18n.t("context.copy_info").to_string();
     let apply_filter_label = i18n.t("context.apply_filter").to_string();
     let copy_group_label = i18n.t("context.copy_group").to_string();
+    let detail_label = if detail_open {
+        i18n.t("action.hide_detail")
+    } else {
+        i18n.t("action.detail")
+    }
+    .to_string();
 
     let view_for_click = view.clone();
     let view_for_right = view.clone();
@@ -4904,9 +4902,15 @@ fn render_packet_row(
             theme.colors.list_even
         })
         .hover(move |style| style.bg(hover_bg))
-        .on_click(move |_, _window, cx| {
+        .on_click(move |event, _window, cx| {
+            let double_click = event.click_count() == 2;
             view_for_click
-                .update(cx, |this, cx| this.select(index, cx))
+                .update(cx, |this, cx| {
+                    this.select(index, cx);
+                    if double_click {
+                        this.toggle_detail(cx);
+                    }
+                })
                 .ok();
         })
         .on_mouse_down(MouseButton::Right, move |_, _window, cx| {
@@ -4938,8 +4942,17 @@ fn render_packet_row(
         );
 
     let element = element.context_menu(move |menu, window, cx| {
-        let follow_view = view_for_menu.clone();
+        let detail_view = view_for_menu.clone();
         let mut menu = menu.item(
+            PopupMenuItem::new(detail_label.clone()).on_click(move |_, _, cx| {
+                detail_view
+                    .update(cx, |this, cx| this.toggle_detail(cx))
+                    .ok();
+            }),
+        );
+        menu = menu.separator();
+        let follow_view = view_for_menu.clone();
+        menu = menu.item(
             PopupMenuItem::new(follow_label.clone())
                 .disabled(stream.is_none())
                 .on_click(move |_, _, cx| {

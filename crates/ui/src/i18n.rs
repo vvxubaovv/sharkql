@@ -131,6 +131,8 @@ impl I18n {
             (Language::EnUs, "status.ready") => "Ready",
             (Language::ZhCn, "status.importing") => "正在导入",
             (Language::EnUs, "status.importing") => "Importing",
+            (Language::ZhCn, "status.finalizing") => "正在整理缓存…",
+            (Language::EnUs, "status.finalizing") => "Finalizing cache…",
             (Language::ZhCn, "status.no_capture") => "没有打开的捕获",
             (Language::EnUs, "status.no_capture") => "No capture open",
             (Language::ZhCn, "status.failed") => "失败",

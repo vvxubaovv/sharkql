@@ -315,6 +315,7 @@ pub struct WorkbenchView {
     error: Option<String>,
     screen: Screen,
     importing: bool,
+    import_finalizing: bool,
     import_frames: u64,
     import_bytes: u64,
     import_total_bytes: u64,
@@ -495,6 +496,7 @@ impl WorkbenchView {
             error: None,
             screen: Screen::Main,
             importing: false,
+            import_finalizing: false,
             import_frames: 0,
             import_bytes: 0,
             import_total_bytes: 0,
@@ -707,6 +709,7 @@ impl WorkbenchView {
         self.warning = None;
         self.screen = Screen::Main;
         self.importing = true;
+        self.import_finalizing = false;
         self.import_frames = 0;
         self.import_bytes = 0;
         self.import_total_bytes = 0;
@@ -754,6 +757,7 @@ impl WorkbenchView {
         match event {
             ImportEvent::Started { .. } => {
                 self.importing = true;
+                self.import_finalizing = false;
                 self.import_frames = 0;
                 self.import_bytes = 0;
                 self.import_total_bytes = 0;
@@ -767,16 +771,21 @@ impl WorkbenchView {
                 self.import_bytes = bytes;
                 self.import_total_bytes = total_bytes;
             }
+            ImportEvent::Finalizing => {
+                self.import_finalizing = true;
+            }
             ImportEvent::Finished {
                 frames, warning, ..
             } => {
                 self.importing = false;
+                self.import_finalizing = false;
                 self.import_frames = frames;
                 self.warning = warning;
                 self.start_query(cx);
             }
             ImportEvent::Failed { message } => {
                 self.importing = false;
+                self.import_finalizing = false;
                 self.warning = None;
                 self.error = Some(message);
             }
@@ -2565,6 +2574,9 @@ impl WorkbenchView {
     }
 
     fn import_percent(&self) -> u64 {
+        if self.import_finalizing {
+            return 100;
+        }
         if self.import_total_bytes == 0 {
             return 0;
         }
@@ -2576,6 +2588,9 @@ impl WorkbenchView {
     }
 
     fn import_label(&self) -> String {
+        if self.import_finalizing {
+            return self.i18n.t("status.finalizing").to_string();
+        }
         if self.import_total_bytes > 0 {
             format!(
                 "{} {} {} · {}%",
@@ -3236,8 +3251,8 @@ impl WorkbenchView {
                     .min_h(px(0.))
                     .relative()
                     .flex()
-                    .justify_center()
-                    .items_start()
+                    .flex_col()
+                    .items_center()
                     .p_6()
                     .child(
                         div()
@@ -3253,462 +3268,478 @@ impl WorkbenchView {
                     )
                     .child(
                         div()
-                            .id("settings-card")
-                            .w(px(760.))
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            .max_w(px(760.))
                             .flex()
                             .flex_col()
-                            .gap_3()
-                            .p_6()
-                            .rounded(px(12.))
-                            .bg(colors.list)
-                            .border_1()
-                            .border_color(colors.border)
-                            .on_click(cx.listener(|_, _, _window, cx| {
-                                cx.stop_propagation();
+                            .id("settings-scroll-content")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.screen = Screen::Main;
+                                cx.notify();
                             }))
+                            .overflow_y_scrollbar()
+                            .id("settings-scroll")
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(18.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(self.i18n.t("settings.title")),
-                                    )
-                                    .child(
-                                        Button::new("settings-close")
-                                            .outline()
-                                            .label(self.i18n.t("action.close"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.screen = Screen::Main;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(row(
-                                self.i18n.t("settings.language").to_string(),
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child({
-                                        let selected =
-                                            self.i18n.language() == Language::ZhCn;
-                                        let button = if selected {
-                                            Button::new("zh").primary()
-                                        } else {
-                                            Button::new("zh").outline()
-                                        };
-                                        button
-                                            .toggled(selected)
-                                            .label("简体中文")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.i18n.set_language(Language::ZhCn);
-                                                let _ = this.settings.set_language("zh-CN");
-                                                this.refresh_placeholders(w, cx);
-                                                cx.notify();
-                                            }))
-                                    })
-                                    .child({
-                                        let selected =
-                                            self.i18n.language() == Language::EnUs;
-                                        let button = if selected {
-                                            Button::new("en").primary()
-                                        } else {
-                                            Button::new("en").outline()
-                                        };
-                                        button.toggled(selected).label("English").on_click(
-                                            cx.listener(|this, _, w, cx| {
-                                                this.i18n.set_language(Language::EnUs);
-                                                let _ = this.settings.set_language("en-US");
-                                                this.refresh_placeholders(w, cx);
-                                                cx.notify();
-                                            }),
-                                        )
-                                    })
-                                    .into_any_element(),
-                            ))
-                            .child(row(
-                                self.i18n.t("settings.theme").to_string(),
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        {
-                                            let selected =
-                                                matches!(self.theme_mode, ThemeMode::Dark);
-                                            let button = if selected {
-                                                Button::new("dark").primary()
-                                            } else {
-                                                Button::new("dark").outline()
-                                            };
-                                            button.toggled(selected)
-                                        }
-                                            .label(self.i18n.t("settings.dark"))
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.set_theme(ThemeMode::Dark, w, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        {
-                                            let selected =
-                                                matches!(self.theme_mode, ThemeMode::Light);
-                                            let button = if selected {
-                                                Button::new("light").primary()
-                                            } else {
-                                                Button::new("light").outline()
-                                            };
-                                            button.toggled(selected)
-                                        }
-                                            .label(self.i18n.t("settings.light"))
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.set_theme(ThemeMode::Light, w, cx)
-                                            })),
-                                    )
-                                    .into_any_element(),
-                            ))
-                            .child(row(
-                                self.i18n.t("settings.tshark").to_string(),
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.tshark_input).w_full()),
-                                    )
-                                    .child(
-                                        Button::new("locate-tshark")
-                                            .outline()
-                                            .label(self.i18n.t("action.locate"))
-                                            .on_click(cx.listener(|_this, _, _window, cx| {
-                                                cx.spawn(async move |this, cx| {
-                                                    if let Some(file) = rfd::AsyncFileDialog::new()
-                                                        .add_filter("tshark", &["exe"])
-                                                        .pick_file()
-                                                        .await
-                                                    {
-                                                        let path = file
-                                                            .path()
-                                                            .display()
-                                                            .to_string();
-                                                        this.update(cx, |this, cx| {
-                                                            this.pending_tshark_path =
-                                                                Some(path);
-                                                            cx.notify();
-                                                        })
-                                                        .ok();
-                                                    }
-                                                })
-                                                .detach();
-                                            })),
-                                    )
-                                    .into_any_element(),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(colors.muted_foreground)
-                                    .child(self.i18n.t("settings.tshark_hint")),
-                            )
-                            .child(row(
-                                self.i18n.t("settings.cache_dir").to_string(),
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(px(10.))
-                                            .child(self.cache_dir_display.clone()),
-                                    )
-                                    .child(
-                                        Button::new("choose-cache-dir")
-                                            .outline()
-                                            .label(self.i18n.t("action.choose_folder"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                let start_dir = this.cache_dir_display.clone();
-                                                cx.spawn(async move |this, cx| {
-                                                    if let Some(folder) = rfd::AsyncFileDialog::new()
-                                                        .set_directory(start_dir)
-                                                        .pick_folder()
-                                                        .await
-                                                    {
-                                                        let path = folder
-                                                            .path()
-                                                            .display()
-                                                            .to_string();
-                                                        this.update(cx, |this, cx| {
-                                                            match this.settings.set_cache_dir(Some(path.clone())) {
-                                                                Ok(()) => {
-                                                                    this.cache_dir_display = path;
-                                                                    this.settings_status = Some(
-                                                                        this.i18n
-                                                                            .t("settings.cache_dir_saved")
-                                                                            .to_string(),
-                                                                    );
-                                                                }
-                                                                Err(error) => {
-                                                                    this.settings_status =
-                                                                        Some(error.to_string());
-                                                                }
-                                                            }
-                                                            cx.notify();
-                                                        })
-                                                        .ok();
-                                                    }
-                                                })
-                                                .detach();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("default-cache-dir")
-                                            .outline()
-                                            .label(self.i18n.t("action.default"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                match this.settings.set_cache_dir(None) {
-                                                    Ok(()) => {
-                                                        this.cache_dir_display =
-                                                            default_cache_dir();
-                                                        this.settings_status = Some(
-                                                            this.i18n
-                                                                .t("settings.cache_dir_saved")
-                                                                .to_string(),
-                                                        );
-                                                    }
-                                                    Err(error) => {
-                                                        this.settings_status =
-                                                            Some(error.to_string());
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .into_any_element(),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(colors.muted_foreground)
-                                    .child(self.i18n.t("settings.cache_dir_hint")),
-                            )
-                            .child(div().h(px(1.)).bg(colors.border).my_2())
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.i18n.t("settings.ai")),
-                            )
-                            .child(row(
-                                self.i18n.t("settings.provider").to_string(),
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        {
-                                            let selected = self.ai_template == "deepseek";
-                                            let button = if selected {
-                                                Button::new("tpl-deepseek").primary()
-                                            } else {
-                                                Button::new("tpl-deepseek").outline()
-                                            };
-                                            button.toggled(selected)
-                                        }
-                                            .label(self.i18n.t("ai.deepseek"))
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.choose_template("deepseek", w, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        {
-                                            let selected = self.ai_template == "openai";
-                                            let button = if selected {
-                                                Button::new("tpl-openai").primary()
-                                            } else {
-                                                Button::new("tpl-openai").outline()
-                                            };
-                                            button.toggled(selected)
-                                        }
-                                            .label(self.i18n.t("ai.openai"))
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.choose_template("openai", w, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        {
-                                            let selected = self.ai_template == "ollama";
-                                            let button = if selected {
-                                                Button::new("tpl-ollama").primary()
-                                            } else {
-                                                Button::new("tpl-ollama").outline()
-                                            };
-                                            button.toggled(selected)
-                                        }
-                                            .label(self.i18n.t("ai.ollama"))
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.choose_template("ollama", w, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        {
-                                            let selected = self.ai_template == "custom";
-                                            let button = if selected {
-                                                Button::new("tpl-custom").primary()
-                                            } else {
-                                                Button::new("tpl-custom").outline()
-                                            };
-                                            button.toggled(selected)
-                                        }
-                                            .label(self.i18n.t("ai.custom"))
-                                            .on_click(cx.listener(|this, _, _w, cx| {
-                                                this.ai_template = "custom".into();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .into_any_element(),
-                            ))
-                            .child(row(
-                                self.i18n.t("settings.base_url").to_string(),
-                                Input::new(&self.ai_base_input).w_full().into_any_element(),
-                            ))
-                            .child(row(
-                                self.i18n.t("settings.model").to_string(),
-                                Input::new(&self.ai_model_input).w_full().into_any_element(),
-                            ))
-                            .child(row(
-                                self.i18n.t("settings.max_tool_rounds").to_string(),
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(100.))
-                                            .child(Input::new(&self.ai_rounds_input).w_full()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.))
-                                            .text_color(colors.muted_foreground)
-                                            .child(self.i18n.t("settings.max_tool_rounds_hint")),
-                                    )
-                                    .into_any_element(),
-                            ))
-                            .child(row(
-                                self.i18n.t("settings.api_key").to_string(),
-                                Input::new(&self.ai_key_input).w_full().into_any_element(),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(colors.muted_foreground)
-                                    .child(self.i18n.t("settings.api_key_hint")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(colors.muted_foreground)
-                                    .child(self.i18n.t("settings.ai_note")),
-                            )
-                            .child(div().h(px(1.)).bg(colors.border))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.i18n.t("settings.mcp")),
-                            )
-                            .child({
-                                let status = self.mcp_status.as_ref().map(|status| {
-                                    let status = status.lock();
-                                    (
-                                        status.running,
-                                        status.port,
-                                        status.token.clone(),
-                                        status.token_file.display().to_string(),
-                                        status.error.clone(),
-                                    )
-                                });
-                                match status {
-                                    Some((running, port, token, token_file, error)) => div()
+                                .id("settings-card")
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .p_6()
+                                .rounded(px(12.))
+                                .bg(colors.list)
+                                .border_1()
+                                .border_color(colors.border)
+                                .on_click(cx.listener(|_, _, _window, cx| {
+                                    cx.stop_propagation();
+                                }))
+                                .child(
+                                    div()
                                         .flex()
-                                        .flex_col()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(18.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(self.i18n.t("settings.title")),
+                                        )
+                                        .child(
+                                            Button::new("settings-close")
+                                                .outline()
+                                                .label(self.i18n.t("action.close"))
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.screen = Screen::Main;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(row(
+                                    self.i18n.t("settings.language").to_string(),
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child({
+                                            let selected =
+                                                self.i18n.language() == Language::ZhCn;
+                                            let button = if selected {
+                                                Button::new("zh").primary()
+                                            } else {
+                                                Button::new("zh").outline()
+                                            };
+                                            button
+                                                .toggled(selected)
+                                                .label("简体中文")
+                                                .on_click(cx.listener(|this, _, w, cx| {
+                                                    this.i18n.set_language(Language::ZhCn);
+                                                    let _ = this.settings.set_language("zh-CN");
+                                                    this.refresh_placeholders(w, cx);
+                                                    cx.notify();
+                                                }))
+                                        })
+                                        .child({
+                                            let selected =
+                                                self.i18n.language() == Language::EnUs;
+                                            let button = if selected {
+                                                Button::new("en").primary()
+                                            } else {
+                                                Button::new("en").outline()
+                                            };
+                                            button.toggled(selected).label("English").on_click(
+                                                cx.listener(|this, _, w, cx| {
+                                                    this.i18n.set_language(Language::EnUs);
+                                                    let _ = this.settings.set_language("en-US");
+                                                    this.refresh_placeholders(w, cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })
+                                        .into_any_element(),
+                                ))
+                                .child(row(
+                                    self.i18n.t("settings.theme").to_string(),
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            {
+                                                let selected =
+                                                    matches!(self.theme_mode, ThemeMode::Dark);
+                                                let button = if selected {
+                                                    Button::new("dark").primary()
+                                                } else {
+                                                    Button::new("dark").outline()
+                                                };
+                                                button.toggled(selected)
+                                            }
+                                                .label(self.i18n.t("settings.dark"))
+                                                .on_click(cx.listener(|this, _, w, cx| {
+                                                    this.set_theme(ThemeMode::Dark, w, cx)
+                                                })),
+                                        )
+                                        .child(
+                                            {
+                                                let selected =
+                                                    matches!(self.theme_mode, ThemeMode::Light);
+                                                let button = if selected {
+                                                    Button::new("light").primary()
+                                                } else {
+                                                    Button::new("light").outline()
+                                                };
+                                                button.toggled(selected)
+                                            }
+                                                .label(self.i18n.t("settings.light"))
+                                                .on_click(cx.listener(|this, _, w, cx| {
+                                                    this.set_theme(ThemeMode::Light, w, cx)
+                                                })),
+                                        )
+                                        .into_any_element(),
+                                ))
+                                .child(row(
+                                    self.i18n.t("settings.tshark").to_string(),
+                                    div()
+                                        .flex()
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_size(px(11.))
-                                                .text_color(if running {
-                                                    colors.success
-                                                } else {
-                                                    colors.danger
-                                                })
-                                                .child(if running {
-                                                    format!(
-                                                        "127.0.0.1:{port} · {}",
-                                                        self.i18n.t("settings.mcp_running")
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "{}: {}",
-                                                        self.i18n.t("settings.mcp_unavailable"),
-                                                        error.unwrap_or_default()
-                                                    )
-                                                }),
+                                                .flex_1()
+                                                .child(Input::new(&self.tshark_input).w_full()),
                                         )
-                                        .child({
-                                            let masked = if token.len() > 16 {
-                                                format!(
-                                                    "{}…{}",
-                                                    &token[..8],
-                                                    &token[token.len() - 8..]
-                                                )
-                                            } else {
-                                                token.clone()
-                                            };
+                                        .child(
+                                            Button::new("locate-tshark")
+                                                .outline()
+                                                .label(self.i18n.t("action.locate"))
+                                                .on_click(cx.listener(|_this, _, _window, cx| {
+                                                    cx.spawn(async move |this, cx| {
+                                                        if let Some(file) = rfd::AsyncFileDialog::new()
+                                                            .add_filter("tshark", &["exe"])
+                                                            .pick_file()
+                                                            .await
+                                                        {
+                                                            let path = file
+                                                                .path()
+                                                                .display()
+                                                                .to_string();
+                                                            this.update(cx, |this, cx| {
+                                                                this.pending_tshark_path =
+                                                                    Some(path);
+                                                                cx.notify();
+                                                            })
+                                                            .ok();
+                                                        }
+                                                    })
+                                                    .detach();
+                                                })),
+                                        )
+                                        .into_any_element(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted_foreground)
+                                        .child(self.i18n.t("settings.tshark_hint")),
+                                )
+                                .child(row(
+                                    self.i18n.t("settings.cache_dir").to_string(),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
                                             div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .text_size(px(10.))
-                                                .text_color(colors.muted_foreground)
-                                                .child(format!("Bearer {masked}\n{token_file}"))
-                                        })
+                                                .child(self.cache_dir_display.clone()),
+                                        )
+                                        .child(
+                                            Button::new("choose-cache-dir")
+                                                .outline()
+                                                .label(self.i18n.t("action.choose_folder"))
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    let start_dir = this.cache_dir_display.clone();
+                                                    cx.spawn(async move |this, cx| {
+                                                        if let Some(folder) = rfd::AsyncFileDialog::new()
+                                                            .set_directory(start_dir)
+                                                            .pick_folder()
+                                                            .await
+                                                        {
+                                                            let path = folder
+                                                                .path()
+                                                                .display()
+                                                                .to_string();
+                                                            this.update(cx, |this, cx| {
+                                                                match this.settings.set_cache_dir(Some(path.clone())) {
+                                                                    Ok(()) => {
+                                                                        this.cache_dir_display = path;
+                                                                        this.settings_status = Some(
+                                                                            this.i18n
+                                                                                .t("settings.cache_dir_saved")
+                                                                                .to_string(),
+                                                                        );
+                                                                    }
+                                                                    Err(error) => {
+                                                                        this.settings_status =
+                                                                            Some(error.to_string());
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            })
+                                                            .ok();
+                                                        }
+                                                    })
+                                                    .detach();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("default-cache-dir")
+                                                .outline()
+                                                .label(self.i18n.t("action.default"))
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    match this.settings.set_cache_dir(None) {
+                                                        Ok(()) => {
+                                                            this.cache_dir_display =
+                                                                default_cache_dir();
+                                                            this.settings_status = Some(
+                                                                this.i18n
+                                                                    .t("settings.cache_dir_saved")
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                        Err(error) => {
+                                                            this.settings_status =
+                                                                Some(error.to_string());
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .into_any_element(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted_foreground)
+                                        .child(self.i18n.t("settings.cache_dir_hint")),
+                                )
+                                .child(div().h(px(1.)).bg(colors.border).my_2())
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.i18n.t("settings.ai")),
+                                )
+                                .child(row(
+                                    self.i18n.t("settings.provider").to_string(),
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            {
+                                                let selected = self.ai_template == "deepseek";
+                                                let button = if selected {
+                                                    Button::new("tpl-deepseek").primary()
+                                                } else {
+                                                    Button::new("tpl-deepseek").outline()
+                                                };
+                                                button.toggled(selected)
+                                            }
+                                                .label(self.i18n.t("ai.deepseek"))
+                                                .on_click(cx.listener(|this, _, w, cx| {
+                                                    this.choose_template("deepseek", w, cx)
+                                                })),
+                                        )
+                                        .child(
+                                            {
+                                                let selected = self.ai_template == "openai";
+                                                let button = if selected {
+                                                    Button::new("tpl-openai").primary()
+                                                } else {
+                                                    Button::new("tpl-openai").outline()
+                                                };
+                                                button.toggled(selected)
+                                            }
+                                                .label(self.i18n.t("ai.openai"))
+                                                .on_click(cx.listener(|this, _, w, cx| {
+                                                    this.choose_template("openai", w, cx)
+                                                })),
+                                        )
+                                        .child(
+                                            {
+                                                let selected = self.ai_template == "ollama";
+                                                let button = if selected {
+                                                    Button::new("tpl-ollama").primary()
+                                                } else {
+                                                    Button::new("tpl-ollama").outline()
+                                                };
+                                                button.toggled(selected)
+                                            }
+                                                .label(self.i18n.t("ai.ollama"))
+                                                .on_click(cx.listener(|this, _, w, cx| {
+                                                    this.choose_template("ollama", w, cx)
+                                                })),
+                                        )
+                                        .child(
+                                            {
+                                                let selected = self.ai_template == "custom";
+                                                let button = if selected {
+                                                    Button::new("tpl-custom").primary()
+                                                } else {
+                                                    Button::new("tpl-custom").outline()
+                                                };
+                                                button.toggled(selected)
+                                            }
+                                                .label(self.i18n.t("ai.custom"))
+                                                .on_click(cx.listener(|this, _, _w, cx| {
+                                                    this.ai_template = "custom".into();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .into_any_element(),
+                                ))
+                                .child(row(
+                                    self.i18n.t("settings.base_url").to_string(),
+                                    Input::new(&self.ai_base_input).w_full().into_any_element(),
+                                ))
+                                .child(row(
+                                    self.i18n.t("settings.model").to_string(),
+                                    Input::new(&self.ai_model_input).w_full().into_any_element(),
+                                ))
+                                .child(row(
+                                    self.i18n.t("settings.max_tool_rounds").to_string(),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(100.))
+                                                .child(Input::new(&self.ai_rounds_input).w_full()),
+                                        )
                                         .child(
                                             div()
                                                 .text_size(px(10.))
                                                 .text_color(colors.muted_foreground)
-                                                .child(self.i18n.t("settings.mcp_hint")),
+                                                .child(self.i18n.t("settings.max_tool_rounds_hint")),
                                         )
                                         .into_any_element(),
-                                    None => div()
+                                ))
+                                .child(row(
+                                    self.i18n.t("settings.api_key").to_string(),
+                                    Input::new(&self.ai_key_input).w_full().into_any_element(),
+                                ))
+                                .child(
+                                    div()
                                         .text_size(px(11.))
-                                        .text_color(colors.danger)
-                                        .child(self.i18n.t("settings.mcp_unavailable"))
-                                        .into_any_element(),
-                                }
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        Button::new("save-settings")
-                                            .primary()
-                                            .label(self.i18n.t("action.save"))
-                                            .on_click(cx.listener(|this, _, _w, cx| {
-                                                this.save_settings(cx)
-                                            })),
-                                    )
-                                    .when_some(self.settings_status.clone(), |el, status| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(colors.success)
-                                                .child(status),
+                                        .text_color(colors.muted_foreground)
+                                        .child(self.i18n.t("settings.api_key_hint")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted_foreground)
+                                        .child(self.i18n.t("settings.ai_note")),
+                                )
+                                .child(div().h(px(1.)).bg(colors.border))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.i18n.t("settings.mcp")),
+                                )
+                                .child({
+                                    let status = self.mcp_status.as_ref().map(|status| {
+                                        let status = status.lock();
+                                        (
+                                            status.running,
+                                            status.port,
+                                            status.token.clone(),
+                                            status.token_file.display().to_string(),
+                                            status.error.clone(),
                                         )
-                                    }),
+                                    });
+                                    match status {
+                                        Some((running, port, token, token_file, error)) => div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(if running {
+                                                        colors.success
+                                                    } else {
+                                                        colors.danger
+                                                    })
+                                                    .child(if running {
+                                                        format!(
+                                                            "127.0.0.1:{port} · {}",
+                                                            self.i18n.t("settings.mcp_running")
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{}: {}",
+                                                            self.i18n.t("settings.mcp_unavailable"),
+                                                            error.unwrap_or_default()
+                                                        )
+                                                    }),
+                                            )
+                                            .child({
+                                                let masked = if token.len() > 16 {
+                                                    format!(
+                                                        "{}…{}",
+                                                        &token[..8],
+                                                        &token[token.len() - 8..]
+                                                    )
+                                                } else {
+                                                    token.clone()
+                                                };
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(format!("Bearer {masked}\n{token_file}"))
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(self.i18n.t("settings.mcp_hint")),
+                                            )
+                                            .into_any_element(),
+                                        None => div()
+                                            .text_size(px(11.))
+                                            .text_color(colors.danger)
+                                            .child(self.i18n.t("settings.mcp_unavailable"))
+                                            .into_any_element(),
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            Button::new("save-settings")
+                                                .primary()
+                                                .label(self.i18n.t("action.save"))
+                                                .on_click(cx.listener(|this, _, _w, cx| {
+                                                    this.save_settings(cx)
+                                                })),
+                                        )
+                                        .when_some(self.settings_status.clone(), |el, status| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(colors.success)
+                                                    .child(status),
+                                            )
+                                        }),
+                                ),
                             ),
                     ),
             )

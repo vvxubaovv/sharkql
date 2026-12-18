@@ -212,6 +212,9 @@ pub enum ImportEvent {
         bytes: u64,
         total_bytes: u64,
     },
+    /// All frames and raw bytes have been parsed; the database writer is
+    /// consolidating the cache with a final checkpoint.
+    Finalizing,
     Finished {
         frames: u64,
         elapsed_ms: u64,

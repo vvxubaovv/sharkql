@@ -134,6 +134,12 @@ impl Store {
         // BLOB-heavy tables compress noticeably better with zstd than the
         // default auto codec; DuckDB still evaluates contains(raw, ?) normally.
         connection.execute_batch("SET force_compression='zstd'")?;
+        // Bulk import commits one appender batch at a time. DuckDB's default
+        // 16 MiB WAL auto-checkpoint rewrites the growing cache file during
+        // those commits, which can block the writer for several seconds at a
+        // time. Defer checkpointing to the explicit CHECKPOINT in
+        // finish_import so it happens once when the import is complete.
+        connection.execute_batch("SET checkpoint_threshold='8GB'; SET wal_autocheckpoint='8GB';")?;
         *self.connection.lock() = Some(connection);
         *self.path.lock() = Some(path.to_path_buf());
         Ok(())

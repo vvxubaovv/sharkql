@@ -1454,6 +1454,9 @@ impl sharkql_api::CaptureApi for CaptureManager {
                         Err(anyhow!("database writer failed: {writer_error}"))
                     }
                 };
+                if result.is_ok() {
+                    let _ = events_for_thread.try_send(ImportEvent::Finalizing);
+                }
                 let finish_error = match &result {
                     Ok(outcome) => store.finish_import(outcome.warning.as_deref()).err(),
                     Err(_) => None,

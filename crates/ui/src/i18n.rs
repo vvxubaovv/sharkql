@@ -312,6 +312,14 @@ impl I18n {
             (Language::EnUs, "settings.dark") => "Dark",
             (Language::ZhCn, "settings.light") => "浅色",
             (Language::EnUs, "settings.light") => "Light",
+            (Language::ZhCn, "settings.frame_time_format") => "帧时间显示格式",
+            (Language::EnUs, "settings.frame_time_format") => "Frame time format",
+            (Language::ZhCn, "settings.frame_time_format_hint") => {
+                "留空保持默认 HH:mm:ss.SSSSSS（如 12:34:56.123456）。示例：YYYY/MM/DD HH:mm:SS、YYYY-MM-DD HH:mm:ss.SSS、HH:mm:ss.SSSSSS；支持 YYYY、YY、MM、DD、HH、mm、ss/SS、SSS（毫秒）、SSSSSS（微秒）、Z（时区偏移）。"
+            }
+            (Language::EnUs, "settings.frame_time_format_hint") => {
+                "Empty keeps the default HH:mm:ss.SSSSSS (e.g. 12:34:56.123456). Examples: YYYY/MM/DD HH:mm:SS, YYYY-MM-DD HH:mm:ss.SSS, HH:mm:ss.SSSSSS. Tokens: YYYY, YY, MM, DD, HH, mm, ss/SS, SSS (ms), SSSSSS (µs), Z (UTC offset)."
+            }
             (Language::ZhCn, "settings.tshark") => "tshark 路径",
             (Language::EnUs, "settings.tshark") => "tshark path",
             (Language::ZhCn, "settings.cache_dir") => "包缓存目录",
@@ -362,6 +370,20 @@ impl I18n {
             }
             (Language::ZhCn, "settings.mcp") => "MCP Server",
             (Language::EnUs, "settings.mcp") => "MCP Server",
+            (Language::ZhCn, "settings.mcp_port") => "MCP 端口",
+            (Language::EnUs, "settings.mcp_port") => "MCP port",
+            (Language::ZhCn, "settings.mcp_port_hint") => {
+                "仅监听 127.0.0.1，范围 1-65535，默认 8787；保存后立即重启 MCP 服务。"
+            }
+            (Language::EnUs, "settings.mcp_port_hint") => {
+                "Binds 127.0.0.1 only, range 1-65535, default 8787. Saving restarts the MCP server immediately."
+            }
+            (Language::ZhCn, "settings.mcp_port_invalid") => {
+                "MCP 端口必须是 1-65535 的整数"
+            }
+            (Language::EnUs, "settings.mcp_port_invalid") => {
+                "MCP port must be an integer between 1 and 65535"
+            }
             (Language::ZhCn, "settings.mcp_running") => "运行中",
             (Language::EnUs, "settings.mcp_running") => "running",
             (Language::ZhCn, "settings.mcp_unavailable") => "MCP 不可用",

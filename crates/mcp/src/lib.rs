@@ -4,6 +4,7 @@
 //! are read-only and operate on the active capture through `CaptureApi`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,8 +13,8 @@ use anyhow::{anyhow, Context as _, Result};
 use parking_lot::Mutex;
 use rand::RngCore;
 use serde_json::{json, Value};
-use sharkql_api::services::CAPTURES;
-use sharkql_api::{CaptureApi, Captures, FollowStream, StreamProtocol};
+use sharkql_api::services::{CAPTURES, SETTINGS};
+use sharkql_api::{CaptureApi, Captures, FollowStream, Settings, StreamProtocol};
 use sharkql_kernel::{Context as KernelContext, Plugin, PluginMeta};
 use tiny_http::{Header, Response, Server, StatusCode};
 
@@ -975,6 +976,63 @@ pub struct McpRuntime {
     pub status: Arc<Mutex<McpStatus>>,
 }
 
+struct RunningServer {
+    server: Arc<Server>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RunningServer {
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.server.unblock();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Owns the currently bound loopback MCP server so settings changes can
+/// restart it on a different port without restarting the application.
+pub struct McpServerController {
+    runtime: McpRuntime,
+    token: String,
+    running: Mutex<Option<RunningServer>>,
+}
+
+impl McpServerController {
+    fn new(runtime: McpRuntime, token: String) -> Arc<Self> {
+        Arc::new(Self {
+            runtime,
+            token,
+            running: Mutex::new(None),
+        })
+    }
+
+    pub fn reconfigure(&self, port: u16) -> Result<()> {
+        let mut running = self.running.lock();
+        if let Some(previous) = running.take() {
+            previous.stop();
+        }
+        {
+            let mut status = self.runtime.status.lock();
+            status.port = port;
+            status.running = false;
+            status.error = None;
+        }
+        match spawn_server(self.token.clone(), self.runtime.clone(), port) {
+            Ok(server) => {
+                *running = Some(server);
+                Ok(())
+            }
+            Err(error) => {
+                self.runtime.status.lock().error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+}
+
 pub struct McpPlugin;
 
 impl Plugin for McpPlugin {
@@ -984,16 +1042,17 @@ impl Plugin for McpPlugin {
     }
 
     fn inject(&self) -> &'static [sharkql_api::ServiceKey] {
-        &[CAPTURES]
+        &[CAPTURES, SETTINGS]
     }
 
     fn apply(&self, ctx: KernelContext, _config: Value) -> Result<()> {
         let captures = ctx.require::<Captures>(CAPTURES)?;
         let tools = McpTools::new(captures.0.clone());
+        let settings = ctx.require::<Settings>(SETTINGS)?;
         let port = std::env::var("SHARKQL_MCP_PORT")
             .ok()
             .and_then(|value| value.parse::<u16>().ok())
-            .unwrap_or(DEFAULT_PORT);
+            .unwrap_or_else(|| settings.mcp_port());
         let token_path = token_path();
         let token = load_or_create_token(&token_path).unwrap_or_else(|_| random_token());
         let status = Arc::new(Mutex::new(McpStatus::new(port, token.clone(), token_path)));
@@ -1005,37 +1064,57 @@ impl Plugin for McpPlugin {
         ctx.provide("mcp.runtime", runtime.clone())?;
         ctx.provide("mcp.tools", tools)?;
         ctx.provide("mcp.status", status.clone())?;
+        let controller = McpServerController::new(runtime.clone(), token.clone());
+        ctx.provide("mcp.server", controller.clone())?;
 
-        if let Err(error) = start_server(token, runtime, status.clone()) {
-            status.lock().error = Some(error.to_string());
+        if let Err(error) = controller.reconfigure(port) {
             log::error!("MCP server unavailable: {error}");
         }
         Ok(())
     }
 }
 
-fn start_server(token: String, runtime: McpRuntime, status: Arc<Mutex<McpStatus>>) -> Result<()> {
-    let port = status.lock().port;
-    let server = Server::http(("127.0.0.1", port))
-        .map_err(|error| anyhow!("bind 127.0.0.1:{port}: {error}"))?;
+fn spawn_server(token: String, runtime: McpRuntime, port: u16) -> Result<RunningServer> {
+    let server = Arc::new(
+        Server::http(("127.0.0.1", port))
+            .map_err(|error| anyhow!("bind 127.0.0.1:{port}: {error}"))?,
+    );
     {
-        let mut status = status.lock();
+        let mut status = runtime.status.lock();
+        status.port = port;
         status.running = true;
         status.error = None;
     }
     log::info!("MCP listening on http://127.0.0.1:{port}/mcp");
 
-    std::thread::Builder::new()
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_for_thread = server.clone();
+    let stop_for_thread = stop.clone();
+    let thread = std::thread::Builder::new()
         .name("sharkql-mcp".into())
         .spawn(move || {
-            for request in server.incoming_requests() {
-                if let Err(error) = handle_request(request, &token, &runtime) {
-                    log::warn!("MCP request failed: {error}");
+            loop {
+                match server_for_thread.recv() {
+                    Ok(request) => {
+                        if let Err(error) = handle_request(request, &token, &runtime) {
+                            log::warn!("MCP request failed: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        if !stop_for_thread.load(Ordering::SeqCst) {
+                            log::warn!("MCP server receive failed: {error}");
+                        }
+                        break;
+                    }
                 }
             }
         })
         .context("spawn MCP server thread")?;
-    Ok(())
+    Ok(RunningServer {
+        server,
+        stop,
+        thread: Some(thread),
+    })
 }
 
 fn handle_request(

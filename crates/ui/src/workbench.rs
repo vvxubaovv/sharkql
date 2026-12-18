@@ -20,13 +20,14 @@ use sharkql_api::{
     PacketSortColumn, StreamProtocol,
 };
 use sharkql_kernel::{Context as KernelContext, Plugin, PluginMeta};
-use sharkql_mcp::{ChannelUiController, McpStatus, McpTools, UiCommand};
+use sharkql_mcp::{ChannelUiController, McpServerController, McpStatus, McpTools, UiCommand};
 
 use crate::assistant::{run_agent, AiMessage, AssistantConfig};
 use crate::i18n::{I18n, Language};
 use crate::packet_paging::{packet_page_window, PacketPageWindow, PACKET_PAGE_SIZE};
 use crate::selectable_text::SelectableText;
 use crate::settings::SettingsStore;
+use crate::time_format::{format_timestamp, DEFAULT_TIME_FORMAT};
 
 struct PacketPageDecoration {
     view: WeakEntity<WorkbenchView>,
@@ -254,6 +255,8 @@ pub struct WorkbenchView {
     ai_rounds_input: Entity<InputState>,
     ai_key_input: Entity<InputState>,
     tshark_input: Entity<InputState>,
+    mcp_port_input: Entity<InputState>,
+    frame_time_format_input: Entity<InputState>,
     cache_dir_display: String,
     packet_pages: HashMap<usize, Rc<Vec<FrameRow>>>,
     packet_page_errors: HashMap<usize, String>,
@@ -293,6 +296,7 @@ pub struct WorkbenchView {
     follow_error: Option<String>,
     mcp_tools: Option<McpTools>,
     mcp_status: Option<std::sync::Arc<parking_lot::Mutex<McpStatus>>>,
+    mcp_controller: Option<Arc<McpServerController>>,
     assistant_open: bool,
     assistant_scroll: ScrollHandle,
     assistant_follow: bool,
@@ -393,6 +397,21 @@ impl WorkbenchView {
             InputState::new(window, cx)
                 .default_value(config.tshark_path.clone().unwrap_or_default())
         });
+        let initial_mcp_port = if config.mcp_port == 0 {
+            8787
+        } else {
+            config.mcp_port
+        };
+        let mcp_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial_mcp_port.to_string())
+                .placeholder("8787")
+        });
+        let frame_time_format_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(config.frame_time_format.clone())
+                .placeholder(DEFAULT_TIME_FORMAT)
+        });
         let cache_dir_display = config
             .cache_dir
             .clone()
@@ -408,6 +427,10 @@ impl WorkbenchView {
             .require::<std::sync::Arc<parking_lot::Mutex<McpStatus>>>("mcp.status")
             .ok()
             .map(|status| (*status).clone());
+        let mcp_controller = ctx
+            .require::<Arc<McpServerController>>("mcp.server")
+            .ok()
+            .map(|controller| (*controller).clone());
 
         let (ui_tx, ui_rx) = async_channel::unbounded::<UiCommand>();
         if let Some(tools) = &mcp_tools {
@@ -435,6 +458,8 @@ impl WorkbenchView {
             ai_rounds_input,
             ai_key_input,
             tshark_input,
+            mcp_port_input,
+            frame_time_format_input,
             cache_dir_display,
             packet_pages: HashMap::new(),
             packet_page_errors: HashMap::new(),
@@ -474,6 +499,7 @@ impl WorkbenchView {
             follow_error: None,
             mcp_tools,
             mcp_status,
+            mcp_controller,
             assistant_open: false,
             assistant_scroll: ScrollHandle::new(),
             assistant_follow: true,
@@ -1451,6 +1477,16 @@ impl WorkbenchView {
         } else {
             Some(tshark)
         };
+        let mcp_port = self
+            .mcp_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0);
+        let frame_time_format = self.frame_time_format_input.read(cx).value().to_string();
+        let previous_mcp_port = self.settings.config().mcp_port;
 
         let mut errors = Vec::new();
         if let Err(error) = self
@@ -1467,6 +1503,31 @@ impl WorkbenchView {
         }
         if let Err(error) = self.settings.save_api_key(&self.ai_template, &key) {
             errors.push(error.to_string());
+        }
+        if let Err(error) = self.settings.set_frame_time_format(&frame_time_format) {
+            errors.push(error.to_string());
+        }
+        match mcp_port {
+            Some(port) => {
+                if let Err(error) = self.settings.set_mcp_port(port) {
+                    errors.push(error.to_string());
+                } else {
+                    let status = self.mcp_status.as_ref().map(|status| {
+                        let status = status.lock();
+                        (status.running, status.port)
+                    });
+                    let needs_restart = previous_mcp_port != port
+                        || !matches!(status, Some((true, running_port)) if running_port == port);
+                    if needs_restart {
+                        if let Some(controller) = &self.mcp_controller {
+                            if let Err(error) = controller.reconfigure(port) {
+                                errors.push(error.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            None => errors.push(self.i18n.t("settings.mcp_port_invalid").to_string()),
         }
 
         self.assistant_has_key = self
@@ -2057,6 +2118,8 @@ impl WorkbenchView {
         let i18n = self.i18n.clone();
         let selected = self.selected;
         let detail_open = self.detail_open;
+        let time_format = self.settings.config().frame_time_format;
+        let time_width = time_column_width(&time_format);
 
         div()
             .flex_1()
@@ -2086,7 +2149,7 @@ impl WorkbenchView {
                     ))
                     .child(self.sort_header_cell(
                         self.i18n.t("packets.time"),
-                        120.,
+                        time_width,
                         false,
                         PacketSortColumn::Time,
                         cx,
@@ -2159,6 +2222,7 @@ impl WorkbenchView {
                                             let i18n = i18n.clone();
                                             let pages = pages.clone();
                                             let page_errors = page_errors.clone();
+                                            let time_format = time_format.clone();
                                             range
                                                 .map(|index| {
                                                     let page = index / PACKET_PAGE_SIZE;
@@ -2175,6 +2239,8 @@ impl WorkbenchView {
                                                             &theme,
                                                             &i18n,
                                                             view.clone(),
+                                                            &time_format,
+                                                            time_width,
                                                         )
                                                     } else {
                                                         render_packet_placeholder(
@@ -3235,7 +3301,7 @@ impl WorkbenchView {
                         .text_color(colors.muted_foreground)
                         .child(label),
                 )
-                .child(div().flex_1().child(control))
+                .child(div().flex_1().min_w(px(0.)).child(control))
         };
 
         let mut page = div()
@@ -3395,6 +3461,26 @@ impl WorkbenchView {
                                                 .on_click(cx.listener(|this, _, w, cx| {
                                                     this.set_theme(ThemeMode::Light, w, cx)
                                                 })),
+                                        )
+                                        .into_any_element(),
+                                ))
+                                .child(row(
+                                    self.i18n.t("settings.frame_time_format").to_string(),
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            Input::new(&self.frame_time_format_input).w_full(),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(colors.muted_foreground)
+                                                .child(
+                                                    self.i18n
+                                                        .t("settings.frame_time_format_hint"),
+                                                ),
                                         )
                                         .into_any_element(),
                                 ))
@@ -3652,6 +3738,25 @@ impl WorkbenchView {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(self.i18n.t("settings.mcp")),
                                 )
+                                .child(row(
+                                    self.i18n.t("settings.mcp_port").to_string(),
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .w(px(100.))
+                                                .child(Input::new(&self.mcp_port_input).w_full()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(colors.muted_foreground)
+                                                .child(self.i18n.t("settings.mcp_port_hint")),
+                                        )
+                                        .into_any_element(),
+                                ))
                                 .child({
                                     let status = self.mcp_status.as_ref().map(|status| {
                                         let status = status.lock();
@@ -4828,8 +4933,10 @@ fn render_packet_row(
     theme: &Theme,
     i18n: &I18n,
     view: WeakEntity<WorkbenchView>,
+    time_format: &str,
+    time_width: f32,
 ) -> AnyElement {
-    let time = format_time(row.ts_epoch_ns);
+    let time = format_timestamp(row.ts_epoch_ns, time_format);
     let source = format_endpoint(&row.src, row.src_port);
     let destination = format_endpoint(&row.dst, row.dst_port);
     let protocol = row.top_protocol.to_ascii_uppercase();
@@ -4956,7 +5063,7 @@ fn render_packet_row(
 
     element = element
         .child(cell(format!("{}", row.frame_no), 56., true, theme, false))
-        .child(cell(time, 120., false, theme, true))
+        .child(cell(time, time_width, false, theme, true))
         .child(cell(source, 135., false, theme, false))
         .child(cell(destination, 135., false, theme, false))
         .child(cell(protocol, 70., false, theme, true).text_color(protocol_color))
@@ -5154,18 +5261,18 @@ fn format_endpoint(host: &str, port: Option<u16>) -> String {
     }
 }
 
-fn format_time(ts_epoch_ns: i64) -> String {
-    if ts_epoch_ns <= 0 {
-        return "--".into();
+fn time_column_width(format: &str) -> f32 {
+    if format.trim().is_empty() {
+        return 120.;
     }
-    let secs = ts_epoch_ns.div_euclid(1_000_000_000);
-    let nanos = ts_epoch_ns.rem_euclid(1_000_000_000) as u32;
-    let Some(utc) = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos) else {
-        return "--".into();
-    };
-    utc.with_timezone(&chrono::Local)
-        .format("%H:%M:%S%.6f")
-        .to_string()
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let sample = format_timestamp(now, format);
+    let width: f32 = sample
+        .chars()
+        .map(|character| if character.is_ascii() { 7.2 } else { 12.0 })
+        .sum::<f32>()
+        + 18.;
+    width.clamp(120., 420.)
 }
 
 fn protocol_color(protocol: &str, _theme: &Theme) -> Rgba {

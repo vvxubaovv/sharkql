@@ -73,6 +73,8 @@ UI: gpui-kit 包列表 / 详情 ◄── SQL: filter 编译 + 查询
 - 设置页：tshark 路径。AI Provider 模板（DeepSeek/OpenAI/Ollama/Custom）。Base URL、模型、API Key（Windows 凭据管理器）。保存 tshark 路径后立即重新探测，不需要重启。
 - 捕获缓存：按源文件规范路径 + 大小 + mtime 生成稳定 DuckDB 缓存；同一文件再次打开直接复用，不再重新跑 tshark。
 - 包缓存目录可在设置页用系统文件夹选择器修改，默认 `%LOCALAPPDATA%\SharkQL\captures`；修改后新打开的抓包使用新目录。
+- 帧时间显示格式可在设置页配置：默认保持 `HH:mm:ss.SSSSSS`，支持 `YYYY/MM/DD HH:mm:SS`、`YYYY-MM-DD HH:mm:ss.SSS` 等格式，设置页附带示例和可用占位符提示；时间列宽度会自动适应格式。
+- MCP 监听端口可在设置页配置（默认 8787，仅监听 127.0.0.1）；保存后立即重启 MCP 服务，运行状态和绑定错误显示在设置页。
 - 导入管线：tshark 只输出 SharkQL 需要的字段（`-T fields`），Rust 从 pcap/pcapng 文件按顺序直接读取原始帧字节；字段行交给 4 个并行 worker 解析，再按帧序以 4096 帧批次交给独立 DuckDB 写线程异步写入；内存中只保留有界批次队列（默认容量 2 个批次，可用 `SHARKQL_IMPORT_BATCH_QUEUE` 调整），解析与入库重叠且不会随抓包大小无限增长；不支持的抓包格式自动回退到 EK JSON 解析。导入期间 DuckDB 自动 checkpoint 阈值调高到 8GB，只在导入完成时执行一次显式 CHECKPOINT，避免大文件导入中途的秒级停顿。
 - 导入体积优化：数据库保留 `raw`（`frame contains` 需要）与过滤/列表元数据，不再保存整棵 EK `layers`、`tcp_payload`/`udp_payload` 和冗余 `cap_len`；Follow 从 `raw` 按 TCP/UDP 头部解析 payload 并继续自研 seq 重组；详情树按需从同一流上下文 pcap 生成。DuckDB 启用 zstd，缓存版本 `v8`。
 - 导入进度：状态栏显示已导入帧数、按源文件大小估算的百分比和进度条。

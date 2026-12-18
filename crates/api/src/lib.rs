@@ -232,6 +232,7 @@ pub trait SettingsService: Send + Sync {
     fn ai_template(&self) -> String;
     fn ai_base_url(&self) -> String;
     fn ai_model(&self) -> String;
+    fn mcp_port(&self) -> u16;
 }
 
 #[derive(Clone)]

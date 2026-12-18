@@ -5,6 +5,7 @@ pub mod markdown;
 pub mod packet_paging;
 pub mod selectable_text;
 pub mod settings;
+pub mod time_format;
 pub mod workbench;
 
 pub use i18n::{I18n, I18nPlugin, Language};

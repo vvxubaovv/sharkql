@@ -36,6 +36,11 @@ pub struct AppConfig {
     pub tshark_path: Option<String>,
     /// Directory for parsed DuckDB capture caches. None = default location.
     pub cache_dir: Option<String>,
+    /// Loopback port for the MCP HTTP server.
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    /// Empty keeps the original HH:mm:ss.SSSSSS frame time display.
+    pub frame_time_format: String,
     /// Recently applied display filters, newest first.
     pub filter_history: Vec<String>,
     pub ai: AiConfig,
@@ -48,6 +53,8 @@ impl Default for AppConfig {
             theme: "dark".into(),
             tshark_path: None,
             cache_dir: None,
+            mcp_port: default_mcp_port(),
+            frame_time_format: String::new(),
             filter_history: Vec::new(),
             ai: AiConfig::default(),
         }
@@ -110,6 +117,25 @@ impl SettingsStore {
         self.config.lock().cache_dir = path
             .map(|path| path.trim().to_string())
             .filter(|path| !path.is_empty());
+        self.save()
+    }
+
+    pub fn set_mcp_port(&self, port: u16) -> Result<()> {
+        if port == 0 {
+            return Err(anyhow::anyhow!("MCP port must be between 1 and 65535"));
+        }
+        self.config.lock().mcp_port = port;
+        self.save()
+    }
+
+    pub fn set_frame_time_format(&self, format: &str) -> Result<()> {
+        let format = format.trim();
+        if format.chars().count() > 128 {
+            return Err(anyhow::anyhow!(
+                "frame time format must be at most 128 characters"
+            ));
+        }
+        self.config.lock().frame_time_format = format.to_string();
         self.save()
     }
 
@@ -180,6 +206,15 @@ impl SettingsService for SettingsStore {
         self.config.lock().cache_dir.clone()
     }
 
+    fn mcp_port(&self) -> u16 {
+        let port = self.config.lock().mcp_port;
+        if port == 0 {
+            default_mcp_port()
+        } else {
+            port
+        }
+    }
+
     fn ai_template(&self) -> String {
         self.config.lock().ai.template.clone()
     }
@@ -191,6 +226,10 @@ impl SettingsService for SettingsStore {
     fn ai_model(&self) -> String {
         self.config.lock().ai.model.clone()
     }
+}
+
+fn default_mcp_port() -> u16 {
+    8787
 }
 
 fn config_dir() -> PathBuf {
